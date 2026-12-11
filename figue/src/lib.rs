@@ -223,7 +223,7 @@ pub use arbitrary_checks::{
     ArbitraryCheckError, TestToArgsConsistencyConfig, TestToArgsRoundTrip,
     assert_to_args_consistency, assert_to_args_roundtrip,
 };
-pub use builder::builder;
+pub use builder::{BuilderError, Config, builder};
 pub use config_format::{ConfigFormat, ConfigFormatError, JsonFormat, JsoncFormat};
 pub use config_value::ConfigValue;
 pub use config_value_parser::{ConfigValueDeserializeError, from_config_value};
@@ -237,6 +237,7 @@ pub use help::{
 pub use json_schema::{JsonSchemaError, JsonSchemaFile, generate_json_schemas, write_json_schemas};
 pub use layers::env::MockEnv;
 pub use layers::file::FormatRegistry;
+pub use schema::Schema;
 pub use to_args::{
     ToArgs, ToArgsError, to_args_string, to_args_string_with_current_exe, to_os_args,
 };

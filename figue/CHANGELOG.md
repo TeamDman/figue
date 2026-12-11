@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Teamy 6.0.0-rc.10 — 2026-12-11
+
+- Mount typed top-level subcommands on a host schema with `Schema::mount_top_level` and decode them with `Driver::run_with`. Parsing, help, and completions share the composed schema.
+
 ### Teamy 6.0.0-rc.9 — 2026-11-26
 
 - Align exact dependencies with the Jiff 1 Facet family and Figue Attrs rc.7. CLI syntax stays the same.

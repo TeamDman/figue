@@ -18,6 +18,73 @@ use heck::ToKebabCase;
 use indexmap::IndexMap;
 
 impl Schema {
+    /// Mount a typed argument struct below this schema's optional subcommand field.
+    /// Use `Driver::run_with` to decode the selected mount separately from the host.
+    pub fn mount_top_level(
+        &mut self,
+        name: &str,
+        aliases: &[&str],
+        shape: &'static Shape,
+    ) -> Result<(), SchemaError> {
+        let site = SchemaErrorContext::root(shape).with_variant(name.to_owned());
+        if self.args.subcommand_field_name.is_none() || !self.args.subcommand_optional {
+            return Err(SchemaError::new(
+                site,
+                "mounts require an optional host subcommand field",
+            ));
+        }
+
+        let mut spellings = std::collections::HashSet::new();
+        for spelling in std::iter::once(name).chain(aliases.iter().copied()) {
+            if spelling.is_empty() || spelling.to_kebab_case() != spelling {
+                return Err(SchemaError::new(
+                    site,
+                    format!("invalid subcommand spelling `{spelling}`"),
+                ));
+            }
+            if !spellings.insert(spelling) || self.args.find_subcommand(spelling).is_some() {
+                return Err(SchemaError::new(
+                    site,
+                    format!("duplicate subcommand spelling `{spelling}`"),
+                ));
+            }
+        }
+        if self.args.subcommands.contains_key(name) {
+            return Err(SchemaError::new(
+                site,
+                format!("duplicate subcommand key `{name}`"),
+            ));
+        }
+
+        let schema = Self::from_shape(shape)?;
+        if !schema.configs.is_empty()
+            || schema.special.help.is_some()
+            || schema.special.html_help.is_some()
+            || schema.special.completions.is_some()
+            || schema.special.version.is_some()
+            || schema.special.export_jsonschemas.is_some()
+        {
+            return Err(SchemaError::new(
+                site,
+                "mounts may only contribute command arguments",
+            ));
+        }
+        self.args.subcommands.insert(
+            name.to_owned(),
+            Subcommand {
+                name: name.to_owned(),
+                aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+                effective_name: name.to_owned(),
+                docs: schema.docs,
+                short: None,
+                args: schema.args,
+                is_flattened_tuple: true,
+                shape,
+            },
+        );
+        Ok(())
+    }
+
     /// Parse a schema from a given shape
     pub(crate) fn from_shape(shape: &'static Shape) -> Result<Self, SchemaError> {
         let struct_type = match &shape.ty {

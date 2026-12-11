@@ -302,7 +302,7 @@ pub struct Subcommand {
     /// When true, the parsed fields need to be wrapped in a "0" field for facet deserialization.
     is_flattened_tuple: bool,
 
-    /// Underlying enum variant shape (kept for defaults / validation).
+    /// The declaring enum for a static variant, or the argument struct for a mount.
     #[facet(skip)]
     shape: &'static Shape,
 }
@@ -818,6 +818,15 @@ impl Subcommand {
             || self
                 .short
                 .is_some_and(|short| name.chars().eq(core::iter::once(short)))
+    }
+
+    /// The separately declared argument type of a runtime mount.
+    pub fn mounted_shape(&self) -> Option<&'static Shape> {
+        matches!(
+            self.shape.ty,
+            facet_core::Type::User(facet_core::UserType::Struct(_))
+        )
+        .then_some(self.shape)
     }
 }
 

@@ -478,17 +478,30 @@ pub(crate) fn generate_help_for_subcommand_with_config_formats_and_shape(
         config,
         config_file_extensions,
     );
-    append_implementation_source_for_subcommand_path(&mut help, shape, subcommand_path, config);
+    append_implementation_source_for_subcommand_path(
+        &mut help,
+        shape,
+        schema,
+        subcommand_path,
+        config,
+    );
     help
 }
 
 fn append_implementation_source_for_subcommand_path(
     help_text: &mut String,
     root_shape: &'static facet_core::Shape,
+    schema: &Schema,
     subcommand_path: &[String],
     config: &HelpConfig,
 ) {
-    let root_shape = config.root_shape.unwrap_or(root_shape);
+    let (root_shape, subcommand_path) = subcommand_path
+        .split_first()
+        .and_then(|(name, remaining)| {
+            let mount = schema.args().subcommands().get(name)?.mounted_shape()?;
+            Some((mount, remaining))
+        })
+        .unwrap_or((config.root_shape.unwrap_or(root_shape), subcommand_path));
     let Some(source_file) = implementation_source_for_subcommand_path(root_shape, subcommand_path)
     else {
         return;

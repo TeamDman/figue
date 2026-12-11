@@ -25,7 +25,7 @@ use std::vec::Vec;
 
 use crate::builder::Config;
 use crate::color::should_use_color;
-use crate::completions::{Shell, generate_completions_for_shape};
+use crate::completions::{Shell, generate_completions_for_schema};
 use crate::config_value::ConfigValue;
 use crate::config_value_parser::{fill_defaults_from_schema, from_config_value};
 use crate::dump::dump_config_with_schema;
@@ -174,7 +174,16 @@ impl<T: Facet<'static>> Driver<T> {
     /// The returned `DriverOutcome` must be handled explicitly:
     /// - Use `.unwrap()` for automatic exit handling (recommended)
     /// - Use `.into_result()` if you need manual control
-    pub fn run(mut self) -> DriverOutcome<T> {
+    pub fn run(self) -> DriverOutcome<T> {
+        self.run_with(from_config_value::<T>)
+    }
+
+    /// Parse the configured schema, then decode its merged, validated value.
+    /// Use this when a selected subcommand has an independently registered type.
+    pub fn run_with<U>(
+        mut self,
+        decode: impl FnOnce(&ConfigValue) -> Result<U, crate::ConfigValueDeserializeError>,
+    ) -> DriverOutcome<U> {
         let _ = self.core;
 
         let mut layers = ConfigLayers::default();
@@ -400,7 +409,11 @@ impl<T: Facet<'static>> Driver<T> {
                             .and_then(|h| h.program_name.clone())
                             .or_else(|| std::env::args().next())
                             .unwrap_or_else(|| "program".to_string());
-                        let script = generate_completions_for_shape(T::SHAPE, shell, &program_name);
+                        let script = generate_completions_for_schema(
+                            &self.config.schema,
+                            shell,
+                            &program_name,
+                        );
                         return DriverOutcome::err(DriverError::Completions { script });
                     }
                     None => {
@@ -813,7 +826,7 @@ impl<T: Facet<'static>> Driver<T> {
         );
         let span_registry = assign_virtual_spans(&mut value_with_virtual_spans);
 
-        let value: T = match from_config_value(&value_with_virtual_spans) {
+        let value = match decode(&value_with_virtual_spans) {
             Ok(v) => v,
             Err(e) => {
                 // Extract virtual span from the error, then look up real location
