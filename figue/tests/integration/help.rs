@@ -684,3 +684,95 @@ fn test_help_shows_subcommand_aliases_with_canonical_name() {
     assert!(help.contains("profile"), "help should show canonical subcommand: {help}");
     assert!(help.contains("aliases: profiles"), "help should surface compatibility aliases: {help}");
 }
+
+#[derive(Facet, Debug)]
+#[repr(u8)]
+#[allow(dead_code)]
+enum AppDir {
+    Local,
+    Roaming,
+    Common,
+    SavedGames,
+    Temp,
+    Cache,
+}
+
+const APP_DIR_VARIANTS: &[&str] = &["local", "roaming", "common", "saved-games", "temp", "cache"];
+
+fn assert_lists_app_dir_variants(help: &str) {
+    let plain = crate::common::strip_ansi(help);
+    for variant in APP_DIR_VARIANTS {
+        assert!(
+            help.contains(variant),
+            "raw help should list {variant}: {help}"
+        );
+        assert!(
+            plain.contains(variant),
+            "ANSI-stripped help should list {variant}: {plain}"
+        );
+    }
+    assert!(
+        plain.contains("[possible values: "),
+        "help should label the accepted values: {plain}"
+    );
+}
+
+#[test]
+fn test_help_required_positional_enum_lists_variants() {
+    #[derive(Facet, Debug)]
+    struct Args {
+        /// Application data directory.
+        #[facet(args::positional)]
+        dir: AppDir,
+    }
+
+    let help = figue::generate_help::<Args>(&figue::HelpConfig {
+        program_name: Some("app".to_string()),
+        ..Default::default()
+    });
+    let plain = crate::common::strip_ansi(&help);
+
+    assert!(plain.contains("app <DIR>"), "{plain}");
+    assert!(plain.contains("<DIR> [Required]"), "{plain}");
+    assert_lists_app_dir_variants(&help);
+}
+
+#[test]
+fn test_help_defaulted_positional_enum_shows_default_and_variants() {
+    #[derive(Facet, Debug)]
+    struct Args {
+        /// Application data directory.
+        #[facet(args::positional, default = AppDir::Roaming)]
+        dir: AppDir,
+    }
+
+    let help = figue::generate_help::<Args>(&figue::HelpConfig {
+        program_name: Some("app".to_string()),
+        ..Default::default()
+    });
+    let plain = crate::common::strip_ansi(&help);
+
+    assert!(plain.contains("app [DIR]"), "{plain}");
+    assert!(plain.contains("<DIR> [Default: `Roaming`]"), "{plain}");
+    assert_lists_app_dir_variants(&help);
+}
+
+#[test]
+fn test_help_optional_positional_enum_lists_variants() {
+    #[derive(Facet, Debug)]
+    struct Args {
+        /// Application data directory.
+        #[facet(default, args::positional)]
+        dir: Option<AppDir>,
+    }
+
+    let help = figue::generate_help::<Args>(&figue::HelpConfig {
+        program_name: Some("app".to_string()),
+        ..Default::default()
+    });
+    let plain = crate::common::strip_ansi(&help);
+
+    assert!(plain.contains("app [DIR]"), "{plain}");
+    assert!(!plain.contains("[Required]"), "{plain}");
+    assert_lists_app_dir_variants(&help);
+}

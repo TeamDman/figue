@@ -2884,6 +2884,11 @@ fn write_arg_help_with_names(
     out.push_str("    ");
 
     let is_positional = arg.kind().is_positional();
+    let positional_enum_variants = if is_positional {
+        arg.cli_value_schema().enum_variants()
+    } else {
+        None
+    };
     let short = names.map_or_else(|| arg.kind().short(), |names| names.short);
     let has_long = names.is_none_or(|names| !names.longs.is_empty());
 
@@ -2910,6 +2915,13 @@ fn write_arg_help_with_names(
             "{}",
             format!("<{}>", name.to_uppercase()).if_supports_color(Stdout, |text| text.green())
         ));
+        if positional_enum_variants.is_some() {
+            if let Some(default) = arg.default() {
+                out.push_str(&format!(" [Default: `{}`]", config_value_summary(default)));
+            } else if arg.required() {
+                out.push_str(" [Required]");
+            }
+        }
     } else {
         let value_mode = arg.named_value_mode();
         let flag_str = if let Some(names) = names {
@@ -2959,6 +2971,15 @@ fn write_arg_help_with_names(
     if let Some(summary) = arg.docs().summary() {
         out.push('\n');
         out.push_str(&wrap_text(summary.trim(), DOC_INDENT, config.width));
+    }
+
+    if let Some(variants) = positional_enum_variants {
+        out.push('\n');
+        out.push_str(&wrap_text(
+            &format!("[possible values: {}]", variants.join(", ")),
+            DOC_INDENT,
+            config.width,
+        ));
     }
 
     if is_counted {
