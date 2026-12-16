@@ -45,7 +45,7 @@ use facet::Facet;
 /// This is reference-counted so it can be shared across all values
 /// that originated from the same file without duplicating the path
 /// and contents.
-#[derive(Debug, Clone, Facet)]
+#[derive(Debug, Clone, PartialEq, Eq, Facet)]
 pub struct ConfigFile {
     /// Path to the config file (UTF-8).
     pub path: Utf8PathBuf,
@@ -68,7 +68,7 @@ impl ConfigFile {
 /// This tracks where a value came from in the layered configuration system,
 /// enabling detailed error messages and config dumps.
 #[repr(u8)]
-#[derive(Debug, Clone, Default, facet::Facet)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, facet::Facet)]
 pub enum Provenance {
     /// Value came from a CLI argument.
     Cli {

@@ -17,6 +17,7 @@ mod subcommand_errors;
 mod subspans;
 mod unknown_keys;
 mod optional_value;
+mod provenance;
 mod to_args;
 mod transparent;
 #[cfg(feature = "arbitrary")]

@@ -26,7 +26,7 @@ use std::vec::Vec;
 use crate::builder::Config;
 use crate::color::should_use_color;
 use crate::completions::{Shell, generate_completions_for_schema};
-use crate::config_value::ConfigValue;
+use crate::config_value::{ConfigValue, ConfigValueVisitor};
 use crate::config_value_parser::{fill_defaults_from_schema, from_config_value};
 use crate::dump::dump_config_with_schema;
 use crate::enum_conflicts::detect_enum_conflicts;
@@ -1308,6 +1308,54 @@ impl<T> DriverOutput<T> {
     /// or if a field lacks the `args::origin` attribute.
     pub fn extract<R: Facet<'static>>(&self) -> Result<R, crate::extract::ExtractError> {
         crate::extract::extract_requirements::<R>(&self.merged_config, &self.schema)
+    }
+
+    /// Borrow the merged configuration value that produced this output.
+    ///
+    /// This is the layered value after CLI, environment, file, and default
+    /// sources have been merged (and environment-variable substitution has
+    /// run), before it was deserialized into `T`. It retains the provenance
+    /// attached to each node, which [`Self::field_provenance`] summarizes.
+    pub fn merged_config(&self) -> &ConfigValue {
+        &self.merged_config
+    }
+
+    /// Report where each non-empty configuration path came from.
+    ///
+    /// Walks [`Self::merged_config`] depth-first and records the provenance of
+    /// every node that carries one, keyed by its dot-delimited path (for
+    /// example `"port"`, `"config.host"`, or `"items.0"`).
+    ///
+    /// [`ConfigValue::ExplicitSome`] wrappers are visited at the same path as
+    /// the value they wrap. An inner value with provenance refines the
+    /// wrapper's entry, while an inner value without provenance leaves the
+    /// wrapper's entry in place.
+    pub fn field_provenance(&self) -> std::collections::BTreeMap<String, Provenance> {
+        let mut collector = ProvenanceCollector {
+            entries: std::collections::BTreeMap::new(),
+        };
+        let mut path = Path::new();
+        self.merged_config.visit(&mut collector, &mut path);
+        collector.entries
+    }
+}
+
+/// Collects the provenance of every non-empty path in a [`ConfigValue`] tree.
+struct ProvenanceCollector {
+    entries: std::collections::BTreeMap<String, Provenance>,
+}
+
+impl ConfigValueVisitor for ProvenanceCollector {
+    fn enter_value(&mut self, path: &Path, value: &ConfigValue) {
+        if path.is_empty() {
+            return;
+        }
+        if let Some(provenance) = value.provenance() {
+            // Inserting only when provenance is present lets an inner value
+            // refine an outer `ExplicitSome` entry, while an inner value with
+            // no provenance preserves the wrapper's entry.
+            self.entries.insert(path.join("."), provenance.clone());
+        }
     }
 }
 

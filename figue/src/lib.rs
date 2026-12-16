@@ -237,6 +237,7 @@ pub use help::{
 pub use json_schema::{JsonSchemaError, JsonSchemaFile, generate_json_schemas, write_json_schemas};
 pub use layers::env::MockEnv;
 pub use layers::file::FormatRegistry;
+pub use provenance::{ConfigFile, Provenance};
 pub use schema::Schema;
 pub use to_args::{
     ToArgs, ToArgsError, to_args_string, to_args_string_with_current_exe, to_os_args,
