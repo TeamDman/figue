@@ -74,6 +74,7 @@ use crate::{
         file::FileConfig,
     },
     schema::{Schema, error::SchemaError},
+    shape::{ShapeConfig, ShapeConfigBuilder},
 };
 
 /// Start configuring an args/config parser for a given type.
@@ -124,6 +125,7 @@ where
         help_config: None,
         env_config: None,
         file_config: None,
+        shape_config: None,
     })
 }
 
@@ -175,6 +177,8 @@ pub struct ConfigBuilder<T> {
     env_config: Option<EnvConfig>,
     /// File parsing settings for the file layer.
     file_config: Option<FileConfig>,
+    /// Opt-in `--shape` output-shape inspection settings, if provided.
+    shape_config: Option<ShapeConfig>,
 }
 
 /// Fully built configuration (schema + sources) for the driver.
@@ -189,6 +193,8 @@ pub struct Config<T> {
     pub env_config: Option<EnvConfig>,
     /// File parsing settings for the file layer.
     pub file_config: Option<FileConfig>,
+    /// Opt-in `--shape` output-shape inspection settings, if provided.
+    pub shape_config: Option<ShapeConfig>,
     /// Type marker.
     _phantom: PhantomData<T>,
 }
@@ -364,6 +370,63 @@ impl<T> ConfigBuilder<T> {
         self
     }
 
+    /// Configure opt-in `--shape` output-shape inspection and/or the opt-in
+    /// top-level `shape` command (`<cli> shape list`, `<cli> shape show <NAME>`).
+    ///
+    /// - Call [`ShapeConfigBuilder::resolver`] to enable per-command `--shape`
+    ///   / `--shape=<DEPTH>` inspection.
+    /// - Call [`ShapeConfigBuilder::catalogue`], [`ShapeConfigBuilder::shapes`],
+    ///   or [`ShapeConfigBuilder::enable_command`] to enable the top-level
+    ///   `shape` command (`shape list` and `shape show <NAME>`).
+    ///
+    /// When neither is configured, both remain disabled and omitted from help
+    /// output and shell completions. If the CLI already defines its own
+    /// top-level `shape` subcommand, that user-defined subcommand takes precedence.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use facet::Facet;
+    /// use figue::{self as args, builder, Driver, DriverError};
+    ///
+    /// #[derive(Facet)]
+    /// struct ListUsersArgs {
+    ///     #[facet(args::named)]
+    ///     tenant: String,
+    /// }
+    ///
+    /// #[derive(Facet)]
+    /// struct UserSummary {
+    ///     id: u64,
+    ///     name: String,
+    /// }
+    ///
+    /// let config = builder::<ListUsersArgs>()
+    ///     .unwrap()
+    ///     .cli(|cli| cli.args(["--shape"]))
+    ///     .shape(|s| {
+    ///         s.resolver(|shape| {
+    ///             shape
+    ///                 .is_shape(ListUsersArgs::SHAPE)
+    ///                 .then_some(UserSummary::SHAPE)
+    ///         })
+    ///     })
+    ///     .build();
+    ///
+    /// let err = Driver::new(config).run().unwrap_err();
+    /// assert!(err.is_shape());
+    /// assert_eq!(err.exit_code(), 0);
+    /// assert!(err.shape_text().unwrap().contains("UserSummary"));
+    /// ```
+    pub fn shape<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(ShapeConfigBuilder) -> ShapeConfigBuilder,
+    {
+        let config = f(ShapeConfigBuilder::new()).build();
+        self.shape_config = config.is_enabled().then_some(config);
+        self
+    }
+
     /// Finalize the builder and return a [`Config`] for use with [`Driver`](crate::Driver).
     ///
     /// After calling this, create a `Driver` and call `run()`:
@@ -393,6 +456,7 @@ impl<T> ConfigBuilder<T> {
             help_config: self.help_config,
             env_config: self.env_config,
             file_config: self.file_config,
+            shape_config: self.shape_config,
             _phantom: PhantomData,
         }
     }

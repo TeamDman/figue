@@ -10,6 +10,7 @@ use crate::schema::{
     ArgLevelSchema, ArgSchema, ConfigFieldGroupSchema, ConfigFieldSchema, ConfigStructSchema,
     ConfigValueSchema, Docs, NamedValueMode, Schema, Subcommand,
 };
+use crate::shape::{ShapeConfig, builtin_shape_subcommand};
 use facet_core::Facet;
 use heck::ToKebabCase;
 use owo_colors::OwoColorize;
@@ -66,6 +67,7 @@ pub fn generate_help_for_shape(shape: &'static facet_core::Shape, config: &HelpC
         &[],
         config,
         DEFAULT_CONFIG_FILE_EXTENSIONS,
+        None,
     )
 }
 
@@ -116,6 +118,7 @@ pub(crate) fn generate_root_html_help_with_config_formats_and_anchor(
     config: &HelpConfig,
     config_file_extensions: &[&str],
     initial_anchor: Option<&str>,
+    shape_config: Option<&ShapeConfig>,
 ) -> String {
     let program_name = resolve_program_name(config);
     let docs = root_docs(schema, config);
@@ -128,6 +131,7 @@ pub(crate) fn generate_root_html_help_with_config_formats_and_anchor(
         config_roots: schema.configs(),
         config_file_extensions,
         initial_anchor,
+        shape_config,
     })
 }
 
@@ -168,6 +172,7 @@ pub(crate) fn generate_html_help_for_subcommand_with_config_formats(
             config,
             config_file_extensions,
             None,
+            None,
         );
     }
 
@@ -185,6 +190,7 @@ pub(crate) fn generate_html_help_for_subcommand_with_config_formats(
                 schema,
                 config,
                 config_file_extensions,
+                None,
                 None,
             );
         };
@@ -205,6 +211,7 @@ pub(crate) fn generate_html_help_for_subcommand_with_config_formats(
         config_roots: &[],
         config_file_extensions: DEFAULT_CONFIG_FILE_EXTENSIONS,
         initial_anchor: None,
+        shape_config: None,
     })
 }
 
@@ -399,6 +406,22 @@ pub(crate) fn generate_help_for_subcommand_with_config_formats(
     config: &HelpConfig,
     config_file_extensions: &[&str],
 ) -> String {
+    generate_help_for_subcommand_with_config_formats_and_shape_config(
+        schema,
+        subcommand_path,
+        config,
+        config_file_extensions,
+        None,
+    )
+}
+
+fn generate_help_for_subcommand_with_config_formats_and_shape_config(
+    schema: &Schema,
+    subcommand_path: &[String],
+    config: &HelpConfig,
+    config_file_extensions: &[&str],
+    shape_config: Option<&ShapeConfig>,
+) -> String {
     let program_name = config
         .program_name
         .clone()
@@ -410,7 +433,13 @@ pub(crate) fn generate_help_for_subcommand_with_config_formats(
         .unwrap_or_else(|| "program".to_string());
 
     if subcommand_path.is_empty() {
-        return generate_help_from_schema(schema, &program_name, config, config_file_extensions);
+        return generate_help_from_schema(
+            schema,
+            &program_name,
+            config,
+            config_file_extensions,
+            shape_config,
+        );
     }
 
     // Navigate to the subcommand
@@ -437,6 +466,7 @@ pub(crate) fn generate_help_for_subcommand_with_config_formats(
                 &program_name,
                 config,
                 config_file_extensions,
+                shape_config,
             );
         }
     }
@@ -456,12 +486,16 @@ pub(crate) fn generate_help_for_subcommand_with_config_formats(
         }
     }
 
+    let shape_flag_depth = shape_config
+        .filter(|s| s.is_flag_enabled())
+        .map(|s| s.default_depth);
     generate_help_for_subcommand_level(
         current_args,
         &parent_args,
         final_sub,
         &command_path.join(" "),
         config,
+        shape_flag_depth,
     )
 }
 
@@ -471,12 +505,14 @@ pub(crate) fn generate_help_for_subcommand_with_config_formats_and_shape(
     subcommand_path: &[String],
     config: &HelpConfig,
     config_file_extensions: &[&str],
+    shape_config: Option<&ShapeConfig>,
 ) -> String {
-    let mut help = generate_help_for_subcommand_with_config_formats(
+    let mut help = generate_help_for_subcommand_with_config_formats_and_shape_config(
         schema,
         subcommand_path,
         config,
         config_file_extensions,
+        shape_config,
     );
     append_implementation_source_for_subcommand_path(
         &mut help,
@@ -486,6 +522,48 @@ pub(crate) fn generate_help_for_subcommand_with_config_formats_and_shape(
         config,
     );
     help
+}
+
+/// Generate help text for the opt-in built-in top-level `shape` command
+/// (`<cli> shape --help`, `<cli> shape list --help`, `<cli> shape show --help`).
+pub(crate) fn generate_builtin_shape_command_help(
+    program_name: &str,
+    subcommand: Option<&str>,
+    config: &HelpConfig,
+    default_depth: usize,
+) -> String {
+    let shape_sub = builtin_shape_subcommand(default_depth);
+    match subcommand {
+        None => generate_help_for_subcommand_level(
+            shape_sub.args(),
+            &[],
+            Some(&shape_sub),
+            &format!("{program_name} shape"),
+            config,
+            None,
+        ),
+        Some(child_name) => {
+            if let Some(child) = shape_sub.args().find_subcommand(child_name) {
+                generate_help_for_subcommand_level(
+                    child.args(),
+                    &[],
+                    Some(child),
+                    &format!("{program_name} shape {}", child.cli_name()),
+                    config,
+                    None,
+                )
+            } else {
+                generate_help_for_subcommand_level(
+                    shape_sub.args(),
+                    &[],
+                    Some(&shape_sub),
+                    &format!("{program_name} shape"),
+                    config,
+                    None,
+                )
+            }
+        }
+    }
 }
 
 fn append_implementation_source_for_subcommand_path(
@@ -539,12 +617,31 @@ fn append_implementation_source_for_subcommand_path(
 /// recursively listing all reachable leaf commands.
 /// In [`HelpListMode::Full`], this returns concatenated help output for each
 /// reachable leaf subcommand under the current command path.
+#[cfg(test)]
 pub(crate) fn generate_help_list_for_subcommand_with_config_formats(
     schema: &Schema,
     subcommand_path: &[String],
     config: &HelpConfig,
     mode: HelpListMode,
     config_file_extensions: &[&str],
+) -> String {
+    generate_help_list_for_subcommand_with_config_formats_and_shape_config(
+        schema,
+        subcommand_path,
+        config,
+        mode,
+        config_file_extensions,
+        None,
+    )
+}
+
+pub(crate) fn generate_help_list_for_subcommand_with_config_formats_and_shape_config(
+    schema: &Schema,
+    subcommand_path: &[String],
+    config: &HelpConfig,
+    mode: HelpListMode,
+    config_file_extensions: &[&str],
+    shape_config: Option<&ShapeConfig>,
 ) -> String {
     let program_name = config
         .program_name
@@ -613,12 +710,15 @@ pub(crate) fn generate_help_list_for_subcommand_with_config_formats(
             collect_leaf_subcommand_paths(&mut leaf_paths, &mut working_path, current_args);
 
             for child_path in leaf_paths {
-                sections.push(generate_help_for_subcommand_with_config_formats(
-                    schema,
-                    &child_path,
-                    config,
-                    config_file_extensions,
-                ));
+                sections.push(
+                    generate_help_for_subcommand_with_config_formats_and_shape_config(
+                        schema,
+                        &child_path,
+                        config,
+                        config_file_extensions,
+                        shape_config,
+                    ),
+                );
             }
             sections.join("\n\n")
         }
@@ -704,6 +804,7 @@ fn generate_help_from_schema(
     program_name: &str,
     config: &HelpConfig,
     config_file_extensions: &[&str],
+    shape_config: Option<&ShapeConfig>,
 ) -> String {
     let mut out = String::new();
 
@@ -736,6 +837,13 @@ fn generate_help_from_schema(
 
     out.push('\n');
 
+    let shape_flag_depth = shape_config
+        .filter(|s| s.is_flag_enabled())
+        .map(|s| s.default_depth);
+    let builtin_shape_sub = shape_config
+        .filter(|s| s.is_command_enabled() && schema.args().find_subcommand("shape").is_none())
+        .map(|s| builtin_shape_subcommand(s.default_depth));
+
     generate_arg_level_help(
         &mut out,
         schema.args(),
@@ -744,6 +852,8 @@ fn generate_help_from_schema(
         program_name,
         config,
         config_file_extensions,
+        shape_flag_depth,
+        builtin_shape_sub.as_ref(),
     );
 
     out
@@ -756,6 +866,7 @@ fn generate_help_for_subcommand_level(
     subcommand: Option<&Subcommand>,
     full_command: &str,
     config: &HelpConfig,
+    shape_flag_depth: Option<usize>,
 ) -> String {
     let mut out = String::new();
 
@@ -793,6 +904,8 @@ fn generate_help_for_subcommand_level(
         full_command,
         config,
         DEFAULT_CONFIG_FILE_EXTENSIONS,
+        shape_flag_depth,
+        None,
     );
 
     out
@@ -851,6 +964,7 @@ struct HtmlHelpDocument<'a> {
     config_roots: &'a [ConfigStructSchema],
     config_file_extensions: &'a [&'a str],
     initial_anchor: Option<&'a str>,
+    shape_config: Option<&'a ShapeConfig>,
 }
 
 fn render_minimal_html_help(command: &str, version: Option<&str>, message: &str) -> String {
@@ -865,6 +979,7 @@ fn render_minimal_html_help(command: &str, version: Option<&str>, message: &str)
         config_roots: &[],
         config_file_extensions: DEFAULT_CONFIG_FILE_EXTENSIONS,
         initial_anchor: None,
+        shape_config: None,
     })
 }
 
@@ -942,8 +1057,21 @@ fn render_html_help_document(doc: HtmlHelpDocument<'_>) -> String {
     out.push_str("</div><input class=\"search\" type=\"search\" placeholder=\"Search flags, commands, config paths, defaults (Cmd/Ctrl-K)\" aria-label=\"Search help\"></div><nav class=\"breadcrumbs\" aria-label=\"Breadcrumb\"><ol data-breadcrumbs><li><a href=\"#top\">");
     push_escaped(&mut out, doc.command);
     out.push_str("</a></li></ol></nav></div>\n");
+    let shape_flag_depth = doc
+        .shape_config
+        .filter(|s| s.is_flag_enabled())
+        .map(|s| s.default_depth);
+    let builtin_shape_sub = doc
+        .shape_config
+        .filter(|s| s.is_command_enabled() && doc.args.find_subcommand("shape").is_none())
+        .map(|s| builtin_shape_subcommand(s.default_depth));
     out.push_str("<div class=\"layout\">\n");
-    render_html_side_nav(&mut out, doc.args, doc.config_roots);
+    render_html_side_nav(
+        &mut out,
+        doc.args,
+        doc.config_roots,
+        builtin_shape_sub.as_ref(),
+    );
     out.push_str("<main id=\"top\">\n<header>\n");
     out.push_str("  <h1>");
     push_escaped(&mut out, doc.command);
@@ -958,14 +1086,22 @@ fn render_html_help_document(doc: HtmlHelpDocument<'_>) -> String {
     render_html_intro(&mut out, doc.docs, doc.description);
 
     out.push_str("</header>\n");
-    render_html_usage(&mut out, doc.args, doc.config_roots, doc.command);
-    render_html_command_sections(&mut out, doc.args, doc.command);
+    render_html_usage(
+        &mut out,
+        doc.args,
+        doc.config_roots,
+        doc.command,
+        shape_flag_depth,
+        builtin_shape_sub.is_some(),
+    );
+    render_html_command_sections(&mut out, doc.args, doc.command, builtin_shape_sub.as_ref());
     render_html_layer_summary(&mut out, doc.config_roots, doc.config_file_extensions);
     render_html_arg_sections(
         &mut out,
         doc.args,
         doc.config_roots,
         doc.config_file_extensions,
+        shape_flag_depth,
     );
     if let Some(initial_anchor) = doc.initial_anchor {
         out.push_str("<script>window.FIGUE_INITIAL_ANCHOR = ");
@@ -981,13 +1117,21 @@ fn render_html_side_nav(
     out: &mut String,
     args: &ArgLevelSchema,
     config_roots: &[ConfigStructSchema],
+    builtin_shape_sub: Option<&Subcommand>,
 ) {
     out.push_str("<nav class=\"side-nav\" aria-label=\"Sections\">\n");
     out.push_str("  <p class=\"side-nav-title\">On This Page</p>\n");
     out.push_str("  <a class=\"nav-section\" href=\"#usage-heading\">Usage</a>\n");
-    if args.has_subcommands() {
+    if args.has_subcommands() || builtin_shape_sub.is_some() {
         out.push_str("  <a class=\"nav-section\" href=\"#commands-heading\">Commands</a>\n");
         for sub in args.subcommands().values() {
+            out.push_str("  <a class=\"nav-command\" href=\"#");
+            push_escaped(out, &command_heading_id(&[sub.cli_name()]));
+            out.push_str("\">");
+            push_escaped(out, sub.cli_name());
+            out.push_str("</a>\n");
+        }
+        if let Some(sub) = builtin_shape_sub {
             out.push_str("  <a class=\"nav-command\" href=\"#");
             push_escaped(out, &command_heading_id(&[sub.cli_name()]));
             out.push_str("\">");
@@ -1047,6 +1191,8 @@ fn render_html_usage(
     args: &ArgLevelSchema,
     config_roots: &[ConfigStructSchema],
     command: &str,
+    shape_flag_depth: Option<usize>,
+    has_builtin_shape_command: bool,
 ) {
     out.push_str(
         "<section aria-labelledby=\"usage-heading\" data-breadcrumb-label=\"Usage\" data-breadcrumb-anchor=\"usage-heading\">\n",
@@ -1059,7 +1205,8 @@ fn render_html_usage(
         .args()
         .iter()
         .any(|(_, arg)| !arg.kind().is_positional())
-        || !config_roots.is_empty();
+        || !config_roots.is_empty()
+        || shape_flag_depth.is_some();
     if has_flags {
         out.push_str(" [OPTIONS]");
     }
@@ -1085,13 +1232,20 @@ fn render_html_usage(
         } else {
             push_escaped(out, " <COMMAND>");
         }
+    } else if has_builtin_shape_command {
+        out.push_str(" [COMMAND]");
     }
 
     out.push_str("</code>\n</section>\n");
 }
 
-fn render_html_command_sections(out: &mut String, args: &ArgLevelSchema, command: &str) {
-    if !args.has_subcommands() {
+fn render_html_command_sections(
+    out: &mut String,
+    args: &ArgLevelSchema,
+    command: &str,
+    builtin_shape_sub: Option<&Subcommand>,
+) {
+    if !args.has_subcommands() && builtin_shape_sub.is_none() {
         return;
     }
 
@@ -1100,6 +1254,9 @@ fn render_html_command_sections(out: &mut String, args: &ArgLevelSchema, command
     );
     out.push_str("  <h2 id=\"commands-heading\">Commands</h2>\n");
     for sub in args.subcommands().values() {
+        render_html_command_card(out, sub, &[sub.cli_name()], command);
+    }
+    if let Some(sub) = builtin_shape_sub {
         render_html_command_card(out, sub, &[sub.cli_name()], command);
     }
     out.push_str("</section>\n");
@@ -1242,6 +1399,7 @@ fn render_html_arg_sections(
     args: &ArgLevelSchema,
     config_roots: &[ConfigStructSchema],
     config_file_extensions: &[&str],
+    shape_default_depth: Option<usize>,
 ) {
     let positionals: Vec<&ArgSchema> = args
         .args()
@@ -1253,6 +1411,8 @@ fn render_html_arg_sections(
         .iter()
         .filter_map(|(_, arg)| (!arg.kind().is_positional()).then_some(arg))
         .collect();
+    let show_shape_option =
+        shape_default_depth.filter(|_| !flags.iter().any(|arg| arg.matches_long_flag("shape")));
 
     if !positionals.is_empty() {
         render_html_table_start(out, "arguments", "Arguments");
@@ -1262,10 +1422,18 @@ fn render_html_arg_sections(
         out.push_str("  </tbody>\n</table>\n</section>\n");
     }
 
-    if !flags.is_empty() || !config_roots.is_empty() {
+    if !flags.is_empty() || !config_roots.is_empty() || show_shape_option.is_some() {
         render_html_table_start(out, "options", "Top-Level Options");
         for arg in flags {
             render_html_arg_row(out, arg);
+        }
+        if let Some(default_depth) = show_shape_option {
+            out.push_str("    <tr class=\"search-item\"><td class=\"names\">");
+            render_code_tokens(out, "--shape[=<DEPTH>]");
+            out.push_str(&format!(
+                "<span class=\"name-meta\">Default <code>{default_depth}</code></span>"
+            ));
+            out.push_str("</td><td><p>Print the command output shape and exit.</p></td></tr>\n");
         }
         for config_root in config_roots {
             render_html_config_rows(out, config_root, config_file_extensions);
@@ -2508,6 +2676,7 @@ fn wrap_text(text: &str, indent: &str, max_width: usize) -> String {
 }
 
 /// Generate help output for an argument level (args + subcommands).
+#[allow(clippy::too_many_arguments)]
 fn generate_arg_level_help(
     out: &mut String,
     args: &ArgLevelSchema,
@@ -2516,11 +2685,18 @@ fn generate_arg_level_help(
     program_name: &str,
     config: &HelpConfig,
     config_file_extensions: &[&str],
+    shape_flag_depth: Option<usize>,
+    builtin_shape_sub: Option<&Subcommand>,
 ) {
     // Positionals and commands belong to this level. Named options can also be
     // consumed by any ancestor, including flattened options and built-ins.
     let mut positionals: Vec<&ArgSchema> = Vec::new();
     let flags = visible_named_args(args, parent_args);
+    let show_shape_option = shape_flag_depth.filter(|_| {
+        !flags
+            .iter()
+            .any(|flag| flag.longs.iter().any(|long| long.name == "shape"))
+    });
 
     for (_name, arg) in args.args().iter() {
         if arg.kind().is_positional() {
@@ -2532,7 +2708,7 @@ fn generate_arg_level_help(
     out.push_str(&format!("{}:\n    ", "USAGE".yellow().bold()));
     out.push_str(program_name);
 
-    if !flags.is_empty() || !config_roots.is_empty() {
+    if !flags.is_empty() || !config_roots.is_empty() || show_shape_option.is_some() {
         out.push_str(" [OPTIONS]");
     }
 
@@ -2551,6 +2727,8 @@ fn generate_arg_level_help(
         } else {
             out.push_str(" <COMMAND>");
         }
+    } else if builtin_shape_sub.is_some() {
+        out.push_str(" [COMMAND]");
     }
 
     out.push_str("\n\n");
@@ -2565,10 +2743,13 @@ fn generate_arg_level_help(
     }
 
     // Options
-    if !flags.is_empty() || !config_roots.is_empty() {
+    if !flags.is_empty() || !config_roots.is_empty() || show_shape_option.is_some() {
         out.push_str(&format!("{}:\n", "OPTIONS".yellow().bold()));
         for arg in &flags {
             write_arg_help_with_names(out, arg.arg, config, Some(arg));
+        }
+        if let Some(default_depth) = show_shape_option {
+            write_shape_option_help(out, default_depth, config);
         }
         for config_root in config_roots {
             write_config_help(out, config_root, config, config_file_extensions);
@@ -2577,13 +2758,30 @@ fn generate_arg_level_help(
     }
 
     // Subcommands
-    if args.has_subcommands() {
+    if args.has_subcommands() || builtin_shape_sub.is_some() {
         out.push_str(&format!("{}:\n", "COMMANDS".yellow().bold()));
         for sub in args.subcommands().values() {
             write_subcommand_help(out, sub, config);
         }
+        if let Some(sub) = builtin_shape_sub {
+            write_subcommand_help(out, sub, config);
+        }
         out.push('\n');
     }
+}
+
+fn write_shape_option_help(out: &mut String, default_depth: usize, config: &HelpConfig) {
+    out.push_str("        ");
+    out.push_str(&format!(
+        "{}[=<DEPTH>] [Default: `{default_depth}`]\n",
+        "--shape".if_supports_color(Stdout, |text| text.green())
+    ));
+    out.push_str(&wrap_text(
+        "Print the command output shape and exit.",
+        "            ",
+        config.width,
+    ));
+    out.push('\n');
 }
 
 /// Write help for a config root.

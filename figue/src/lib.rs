@@ -204,6 +204,7 @@ pub(crate) mod path;
 pub(crate) mod provenance;
 pub(crate) mod reflection;
 pub(crate) mod schema;
+pub(crate) mod shape;
 pub(crate) mod span;
 pub(crate) mod span_registry;
 pub(crate) mod suggest;
@@ -239,6 +240,11 @@ pub use layers::env::MockEnv;
 pub use layers::file::FormatRegistry;
 pub use provenance::{ConfigFile, Provenance};
 pub use schema::Schema;
+pub use shape::{
+    DEFAULT_SHAPE_DEPTH, DescribedShapeKind, DescribedShapeMember, DescribedShapeType,
+    ShapeCatalogueFn, ShapeConfig, ShapeConfigBuilder, ShapeEntry, ShapeFormatterFn,
+    ShapeResolverFn, describe_shape, generate_shape_description,
+};
 pub use to_args::{
     ToArgs, ToArgsError, to_args_string, to_args_string_with_current_exe, to_os_args,
 };

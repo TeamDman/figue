@@ -80,6 +80,7 @@ impl Schema {
                 args: schema.args,
                 is_flattened_tuple: true,
                 shape,
+                payload_shape: shape,
             },
         );
         Ok(())
@@ -997,6 +998,27 @@ fn variant_payload_context(enum_shape: &'static Shape, variant: &Variant) -> Sch
     }
 }
 
+fn variant_payload_shape(enum_shape: &'static Shape, variant: &Variant) -> &'static Shape {
+    if is_flattened_tuple_variant(variant) {
+        return variant.data.fields[0].shape();
+    }
+
+    if let Some(subcommand_field) = variant
+        .data
+        .fields
+        .iter()
+        .find(|field| field.has_attr(Some("args"), "subcommand"))
+    {
+        let mut shape = subcommand_field.shape();
+        while let Def::Option(option_def) = shape.def {
+            shape = option_def.t;
+        }
+        return shape;
+    }
+
+    enum_shape
+}
+
 fn arg_level_from_fields(
     fields: &'static [Field],
     ctx: &SchemaErrorContext,
@@ -1332,6 +1354,7 @@ fn arg_level_from_fields_with_prefix(
                     args: args_schema,
                     is_flattened_tuple,
                     shape: enum_shape,
+                    payload_shape: variant_payload_shape(enum_shape, variant),
                 };
 
                 if let Some(existing_ctx) = seen_subcommands.get(&cli_name) {

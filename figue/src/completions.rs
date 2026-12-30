@@ -8,6 +8,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use crate::schema::{ArgLevelSchema, ArgSchema, NamedValueMode, Schema, Subcommand};
+use crate::shape::{ShapeConfig, builtin_shape_subcommand};
 
 /// Supported shells for completion generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, facet::Facet)]
@@ -64,23 +65,72 @@ pub fn generate_completions_for_schema(
     shell: Shell,
     program_name: &str,
 ) -> String {
+    generate_completions_for_schema_with_shape(schema, shell, program_name, None)
+}
+
+/// Generate shell completion script from a schema, optionally including the
+/// opt-in `--shape` flag and/or top-level `shape` command.
+pub(crate) fn generate_completions_for_schema_with_shape(
+    schema: &Schema,
+    shell: Shell,
+    program_name: &str,
+    shape_config: Option<&ShapeConfig>,
+) -> String {
+    let include_shape_flag = shape_config.is_some_and(ShapeConfig::is_flag_enabled);
+    let builtin_shape_sub = shape_config
+        .filter(|config| {
+            config.is_command_enabled() && schema.args().find_subcommand("shape").is_none()
+        })
+        .map(|config| builtin_shape_subcommand(config.default_depth));
     match shell {
-        Shell::Bash => generate_bash(schema.args(), program_name),
-        Shell::Zsh => generate_zsh(schema.args(), program_name),
-        Shell::Fish => generate_fish(schema.args(), program_name),
+        Shell::Bash => generate_bash(
+            schema.args(),
+            program_name,
+            include_shape_flag,
+            builtin_shape_sub.as_ref(),
+        ),
+        Shell::Zsh => generate_zsh(
+            schema.args(),
+            program_name,
+            include_shape_flag,
+            builtin_shape_sub.as_ref(),
+        ),
+        Shell::Fish => generate_fish(
+            schema.args(),
+            program_name,
+            include_shape_flag,
+            builtin_shape_sub.as_ref(),
+        ),
     }
 }
 
 // === Bash Completion ===
 
-fn generate_bash(args: &ArgLevelSchema, program_name: &str) -> String {
+fn generate_bash(
+    args: &ArgLevelSchema,
+    program_name: &str,
+    include_shape: bool,
+    builtin_shape_sub: Option<&Subcommand>,
+) -> String {
     let mut out = String::new();
 
     // Generate the main completion function
-    generate_bash_function(&mut out, args, program_name, &[]);
+    generate_bash_function(
+        &mut out,
+        args,
+        program_name,
+        &[],
+        include_shape,
+        builtin_shape_sub,
+    );
 
     // Generate subcommand functions recursively
-    generate_bash_subcommand_functions(&mut out, args, program_name, &[]);
+    generate_bash_subcommand_functions(&mut out, args, program_name, &[], include_shape);
+    if let Some(sub) = builtin_shape_sub {
+        let sub_path = [sub.cli_name()];
+        generate_bash_function(&mut out, sub.args(), program_name, &sub_path, false, None);
+        generate_bash_subcommand_functions(&mut out, sub.args(), program_name, &sub_path, false);
+    }
 
     // Register the completion
     out.push_str(&format!("complete -F _{program_name} {program_name}\n"));
@@ -93,6 +143,8 @@ fn generate_bash_function(
     args: &ArgLevelSchema,
     program_name: &str,
     path: &[&str],
+    include_shape: bool,
+    extra_subcommand: Option<&Subcommand>,
 ) {
     let func_name = if path.is_empty() {
         program_name.to_string()
@@ -100,7 +152,7 @@ fn generate_bash_function(
         format!("{}_{}", program_name, path.join("_").replace('-', "_"))
     };
 
-    let (flags, subcommands) = collect_options(args);
+    let (flags, subcommands) = collect_options(args, include_shape, extra_subcommand);
 
     out.push_str(&format!(
         r#"_{func_name}() {{
@@ -269,28 +321,53 @@ fn generate_bash_subcommand_functions(
     args: &ArgLevelSchema,
     program_name: &str,
     path: &[&str],
+    include_shape: bool,
 ) {
     for (_, sub) in args.subcommands() {
         let mut new_path = path.to_vec();
         new_path.push(sub.cli_name());
-        generate_bash_function(out, sub.args(), program_name, &new_path);
-        generate_bash_subcommand_functions(out, sub.args(), program_name, &new_path);
+        generate_bash_function(
+            out,
+            sub.args(),
+            program_name,
+            &new_path,
+            include_shape,
+            None,
+        );
+        generate_bash_subcommand_functions(out, sub.args(), program_name, &new_path, include_shape);
     }
 }
 
 // === Zsh Completion ===
 
-fn generate_zsh(args: &ArgLevelSchema, program_name: &str) -> String {
+fn generate_zsh(
+    args: &ArgLevelSchema,
+    program_name: &str,
+    include_shape: bool,
+    builtin_shape_sub: Option<&Subcommand>,
+) -> String {
     let mut out = String::new();
 
     // Header with compdef directive
     out.push_str(&format!("#compdef {program_name}\n\n"));
 
     // Generate the main completion function
-    generate_zsh_function(&mut out, args, program_name, program_name);
+    generate_zsh_function(
+        &mut out,
+        args,
+        program_name,
+        program_name,
+        include_shape,
+        builtin_shape_sub,
+    );
 
     // Generate subcommand helper functions
-    generate_zsh_subcommand_helpers(&mut out, args, program_name);
+    generate_zsh_subcommand_helpers(&mut out, args, program_name, include_shape);
+    if let Some(sub) = builtin_shape_sub {
+        let func_name = format!("{}_{}", program_name, sub.cli_name().replace('-', "_"));
+        generate_zsh_function(&mut out, sub.args(), &func_name, program_name, false, None);
+        generate_zsh_subcommand_helpers(&mut out, sub.args(), &func_name, false);
+    }
 
     // Footer: works for both autoload (fpath) and inline sourcing (eval/source)
     out.push_str(&format!(
@@ -311,6 +388,8 @@ fn generate_zsh_function(
     args: &ArgLevelSchema,
     func_name: &str,
     _program_name: &str,
+    include_shape: bool,
+    extra_subcommand: Option<&Subcommand>,
 ) {
     out.push_str(&format!(
         r#"_{func_name}() {{
@@ -321,7 +400,7 @@ fn generate_zsh_function(
 "#
     ));
 
-    let (flags, subcommands) = collect_options(args);
+    let (flags, subcommands) = collect_options(args, include_shape, extra_subcommand);
 
     // Build options array with proper zsh _arguments format
     out.push_str("    options=(\n");
@@ -440,12 +519,24 @@ fn generate_zsh_function(
     }
 }
 
-fn generate_zsh_subcommand_helpers(out: &mut String, args: &ArgLevelSchema, parent_func: &str) {
+fn generate_zsh_subcommand_helpers(
+    out: &mut String,
+    args: &ArgLevelSchema,
+    parent_func: &str,
+    include_shape: bool,
+) {
     for (_, sub) in args.subcommands() {
         let func_name = format!("{}_{}", parent_func, sub.cli_name().replace('-', "_"));
-        generate_zsh_function(out, sub.args(), &func_name, parent_func);
+        generate_zsh_function(
+            out,
+            sub.args(),
+            &func_name,
+            parent_func,
+            include_shape,
+            None,
+        );
         // Recurse for nested subcommands
-        generate_zsh_subcommand_helpers(out, sub.args(), &func_name);
+        generate_zsh_subcommand_helpers(out, sub.args(), &func_name, include_shape);
     }
 }
 
@@ -458,22 +549,47 @@ fn escape_zsh_description(s: &str) -> String {
 
 // === Fish Completion ===
 
-fn generate_fish(args: &ArgLevelSchema, program_name: &str) -> String {
+fn generate_fish(
+    args: &ArgLevelSchema,
+    program_name: &str,
+    include_shape: bool,
+    builtin_shape_sub: Option<&Subcommand>,
+) -> String {
     let mut out = String::new();
 
     out.push_str(&format!("# Fish completion for {program_name}\n\n"));
 
     // Generate completions for top level
-    generate_fish_level(&mut out, args, program_name, &[]);
+    generate_fish_level(
+        &mut out,
+        args,
+        program_name,
+        &[],
+        include_shape,
+        builtin_shape_sub,
+    );
 
     // Generate completions for subcommands recursively
     generate_fish_subcommands(&mut out, args, program_name, &[]);
+    if let Some(sub) = builtin_shape_sub {
+        let sub_path = [sub.cli_name()];
+        generate_fish_level(&mut out, sub.args(), program_name, &sub_path, false, None);
+        generate_fish_subcommands(&mut out, sub.args(), program_name, &sub_path);
+    }
 
     out
 }
 
-fn generate_fish_level(out: &mut String, args: &ArgLevelSchema, program_name: &str, path: &[&str]) {
-    let (flags, subcommands) = collect_options(args);
+fn generate_fish_level(
+    out: &mut String,
+    args: &ArgLevelSchema,
+    program_name: &str,
+    path: &[&str],
+    include_shape: bool,
+    extra_subcommand: Option<&Subcommand>,
+) {
+    let (flags, subcommands) =
+        collect_options(args, include_shape && path.is_empty(), extra_subcommand);
 
     // Build the condition for this level
     let condition = if path.is_empty() {
@@ -571,7 +687,7 @@ fn generate_fish_subcommands(
     for (_, sub) in args.subcommands() {
         let mut new_path = path.to_vec();
         new_path.push(sub.cli_name());
-        generate_fish_level(out, sub.args(), program_name, &new_path);
+        generate_fish_level(out, sub.args(), program_name, &new_path, false, None);
         generate_fish_subcommands(out, sub.args(), program_name, &new_path);
     }
 }
@@ -604,7 +720,11 @@ impl SubcommandInfo {
 /// This uses the Schema which already has:
 /// - Flattened fields at the correct level
 /// - Renames applied (effective names)
-fn collect_options(args: &ArgLevelSchema) -> (Vec<FlagInfo>, Vec<SubcommandInfo>) {
+fn collect_options(
+    args: &ArgLevelSchema,
+    include_shape: bool,
+    extra_subcommand: Option<&Subcommand>,
+) -> (Vec<FlagInfo>, Vec<SubcommandInfo>) {
     let mut flags = Vec::new();
     let mut subcommands = Vec::new();
 
@@ -615,8 +735,26 @@ fn collect_options(args: &ArgLevelSchema) -> (Vec<FlagInfo>, Vec<SubcommandInfo>
         }
     }
 
+    if include_shape
+        && !flags
+            .iter()
+            .any(|flag| flag.long == "shape" || flag.aliases.iter().any(|alias| alias == "shape"))
+    {
+        flags.push(FlagInfo {
+            long: "shape".to_string(),
+            aliases: Vec::new(),
+            short: None,
+            doc: Some("Print the command output shape and exit.".to_string()),
+            value_mode: NamedValueMode::BoolFlag,
+        });
+    }
+
     // Collect subcommands (Schema already handles renames via cli_name)
     for sub in args.subcommands().values() {
+        subcommands.push(subcommand_to_info(sub));
+    }
+
+    if let Some(sub) = extra_subcommand {
         subcommands.push(subcommand_to_info(sub));
     }
 

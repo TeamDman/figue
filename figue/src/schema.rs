@@ -305,6 +305,12 @@ pub struct Subcommand {
     /// The declaring enum for a static variant, or the argument struct for a mount.
     #[facet(skip)]
     shape: &'static Shape,
+
+    /// The Facet shape representing this subcommand's payload type, when it is
+    /// a distinct type (such as a flattened tuple variant payload struct or a
+    /// runtime mount), or the declaring enum shape for struct and unit variants.
+    #[facet(skip)]
+    payload_shape: &'static Shape,
 }
 
 /// Schema for a singular argument
@@ -827,6 +833,49 @@ impl Subcommand {
             facet_core::Type::User(facet_core::UserType::Struct(_))
         )
         .then_some(self.shape)
+    }
+
+    /// The Facet shape representing this subcommand's payload type.
+    ///
+    /// For tuple variants carrying a single struct payload (`Sub(SubArgs)`) and
+    /// runtime mounts, this returns the payload struct's shape (`SubArgs::SHAPE`).
+    /// For struct variants wrapping a nested subcommand enum, this returns the
+    /// nested subcommand enum's shape. For other struct variants and unit
+    /// variants, this returns the declaring enum's shape.
+    pub fn payload_shape(&self) -> &'static Shape {
+        self.payload_shape
+    }
+
+    /// Construct a synthetic top-level `shape` subcommand from its built-in schema,
+    /// injecting the configured default traversal depth onto `shape show --depth`.
+    pub(crate) fn from_builtin_shape_schema(
+        shape: &'static Shape,
+        mut schema: Schema,
+        default_depth: usize,
+    ) -> Self {
+        if let Some(show) = schema
+            .args
+            .subcommands
+            .values_mut()
+            .find(|sub| sub.cli_name() == "show")
+            && let Some(depth_arg) = show.args.args.get_mut("depth")
+        {
+            depth_arg.default = Some(crate::config_value::ConfigValue::Integer(
+                crate::config_value::Sourced::new(default_depth as i64),
+            ));
+        }
+
+        Self {
+            name: "shape".to_string(),
+            aliases: Vec::new(),
+            effective_name: "shape".to_string(),
+            docs: schema.docs,
+            short: None,
+            args: schema.args,
+            is_flattened_tuple: true,
+            shape,
+            payload_shape: shape,
+        }
     }
 }
 

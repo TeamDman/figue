@@ -25,26 +25,32 @@ use std::vec::Vec;
 
 use crate::builder::Config;
 use crate::color::should_use_color;
-use crate::completions::{Shell, generate_completions_for_schema};
+use crate::completions::{Shell, generate_completions_for_schema_with_shape};
 use crate::config_value::{ConfigValue, ConfigValueVisitor};
 use crate::config_value_parser::{fill_defaults_from_schema, from_config_value};
 use crate::dump::dump_config_with_schema;
 use crate::enum_conflicts::detect_enum_conflicts;
 use crate::env_subst::{EnvSubstError, RealEnv, substitute_env_vars};
 use crate::help::{
+    generate_builtin_shape_command_help,
     generate_help_for_subcommand_with_config_formats_and_shape,
-    generate_help_list_for_subcommand_with_config_formats,
+    generate_help_list_for_subcommand_with_config_formats_and_shape_config,
     generate_root_html_help_with_config_formats_and_anchor, html_help_anchor_for_subcommand_path,
     open_html_help_file, write_html_help_to_temp_file,
 };
 use crate::json_schema::{JsonSchemaError, write_json_schema_files};
-use crate::layers::{cli::parse_cli, env::parse_env, file::parse_file};
+use crate::layers::{cli::parse_cli_with_shape, env::parse_env, file::parse_file};
 use crate::merge::merge_layers;
 use crate::missing::{
     build_corrected_command_diagnostics, collect_missing_fields, format_missing_fields_summary,
+    normalize_program_name,
 };
 use crate::path::Path;
 use crate::provenance::{FileResolution, Override, Provenance};
+use crate::shape::{
+    BuiltinShapeCommand, collect_shape_catalogue, render_shape_list,
+    render_undeclared_shape_message, resolve_shape_entry,
+};
 use crate::span::Span;
 use crate::span_registry::assign_virtual_spans;
 use facet_core::Facet;
@@ -190,6 +196,16 @@ impl<T: Facet<'static>> Driver<T> {
         let mut all_diagnostics = Vec::new();
         let mut file_resolution = None;
         let mut invalid_subcommand_path = false;
+        let mut shape_request = None;
+        let mut invalid_shape_arg = false;
+        let mut shape_command = None;
+        let shape_config = self
+            .config
+            .shape_config
+            .as_ref()
+            .filter(|config| config.is_enabled());
+        let shape_flag_enabled = shape_config.is_some_and(|config| config.is_flag_enabled());
+        let shape_command_enabled = shape_config.is_some_and(|config| config.is_command_enabled());
 
         // Get CLI args source for Ariadne error display
         // None means no arguments were provided (used for better error formatting)
@@ -220,8 +236,16 @@ impl<T: Facet<'static>> Driver<T> {
 
         // 1b. CLI layer (parsed first to get config file path)
         if let Some(ref cli_config) = self.config.cli_config {
-            let output = parse_cli(&self.config.schema, cli_config);
+            let output = parse_cli_with_shape(
+                &self.config.schema,
+                cli_config,
+                shape_flag_enabled,
+                shape_command_enabled,
+            );
             invalid_subcommand_path = output.invalid_subcommand_path;
+            shape_request = output.shape_request;
+            invalid_shape_arg = output.invalid_shape_arg;
+            shape_command = output.shape_command;
             layers.cli = output.layer;
             tracing::debug!(cli_value = ?layers.cli.value, "driver: parsed CLI layer");
             all_diagnostics.extend(layers.cli.diagnostics.iter().cloned());
@@ -268,6 +292,36 @@ impl<T: Facet<'static>> Driver<T> {
                     .cloned()
                     .unwrap_or_default();
 
+                if let (Some(shape_config), Some(command)) = (
+                    shape_config.filter(|config| config.is_command_enabled()),
+                    &shape_command,
+                ) {
+                    let target = match command {
+                        BuiltinShapeCommand::Help { subcommand } => *subcommand,
+                        BuiltinShapeCommand::List { .. } => Some("list"),
+                        BuiltinShapeCommand::Show { .. } => Some("show"),
+                    };
+                    let program_name = help_config
+                        .program_name
+                        .clone()
+                        .or_else(|| {
+                            std::env::args()
+                                .next()
+                                .map(|path| normalize_program_name(&path))
+                        })
+                        .unwrap_or_else(|| "program".to_string());
+                    let text = generate_builtin_shape_command_help(
+                        &program_name,
+                        target,
+                        &help_config,
+                        shape_config.default_depth,
+                    );
+                    return DriverOutcome::err(DriverError::Help {
+                        text,
+                        suggestion: None,
+                    });
+                }
+
                 // Extract subcommand path for subcommand-aware help
                 let subcommand_path = if let Some(subcommand_field) =
                     self.config.schema.args().subcommand_field_name()
@@ -279,12 +333,13 @@ impl<T: Facet<'static>> Driver<T> {
 
                 let config_file_extensions = self.config_file_extensions();
                 let text = if let Some(mode) = layers.cli.help_list_mode {
-                    generate_help_list_for_subcommand_with_config_formats(
+                    generate_help_list_for_subcommand_with_config_formats_and_shape_config(
                         &self.config.schema,
                         &subcommand_path,
                         &help_config,
                         mode,
                         &config_file_extensions,
+                        shape_config,
                     )
                 } else {
                     generate_help_for_subcommand_with_config_formats_and_shape(
@@ -293,6 +348,7 @@ impl<T: Facet<'static>> Driver<T> {
                         &subcommand_path,
                         &help_config,
                         &config_file_extensions,
+                        shape_config,
                     )
                 };
                 return DriverOutcome::err(DriverError::Help {
@@ -334,6 +390,7 @@ impl<T: Facet<'static>> Driver<T> {
                     &help_config,
                     &config_file_extensions,
                     initial_anchor.as_deref(),
+                    shape_config,
                 );
 
                 match write_html_help_to_temp_file(&html) {
@@ -342,6 +399,151 @@ impl<T: Facet<'static>> Driver<T> {
                         return DriverOutcome::err(DriverError::HtmlHelpFailed { error });
                     }
                 }
+            }
+
+            // Check for opt-in top-level `shape` command (`shape list` / `shape show <NAME>`)
+            if let (Some(shape_config), Some(command)) = (
+                shape_config.filter(|config| config.is_command_enabled()),
+                shape_command,
+            ) {
+                let help_config = self
+                    .config
+                    .help_config
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_default();
+                let program_name = help_config
+                    .program_name
+                    .clone()
+                    .or_else(|| {
+                        std::env::args()
+                            .next()
+                            .map(|path| normalize_program_name(&path))
+                    })
+                    .unwrap_or_else(|| "program".to_string());
+
+                if let BuiltinShapeCommand::Help { subcommand } = command {
+                    let text = generate_builtin_shape_command_help(
+                        &program_name,
+                        subcommand,
+                        &help_config,
+                        shape_config.default_depth,
+                    );
+                    return DriverOutcome::err(DriverError::Help {
+                        text,
+                        suggestion: None,
+                    });
+                }
+
+                let has_cli_errors = all_diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error);
+                if !has_cli_errors {
+                    let root_shape = self
+                        .config
+                        .help_config
+                        .as_ref()
+                        .and_then(|help| help.root_shape)
+                        .unwrap_or(T::SHAPE);
+                    let entries =
+                        collect_shape_catalogue(&self.config.schema, root_shape, shape_config);
+
+                    match command {
+                        BuiltinShapeCommand::List { filter } => {
+                            let text = render_shape_list(
+                                &program_name,
+                                &entries,
+                                filter.as_deref(),
+                                should_use_color(),
+                            );
+                            return DriverOutcome::err(DriverError::Shape { text });
+                        }
+                        BuiltinShapeCommand::Show {
+                            name,
+                            name_span,
+                            depth,
+                        } => match resolve_shape_entry(&entries, &name, &program_name) {
+                            Ok(entry) => {
+                                let effective_depth = depth.unwrap_or(shape_config.default_depth);
+                                let text = shape_config.format(entry.shape, effective_depth);
+                                return DriverOutcome::err(DriverError::Shape { text });
+                            }
+                            Err(message) => {
+                                all_diagnostics.push(Diagnostic {
+                                    message,
+                                    label: None,
+                                    path: None,
+                                    span: name_span,
+                                    severity: Severity::Error,
+                                });
+                            }
+                        },
+                        BuiltinShapeCommand::Help { .. } => unreachable!(),
+                    }
+                }
+            }
+
+            // Check for opt-in --shape / --shape=<DEPTH>
+            if let (Some(shape_config), Some(request)) = (
+                shape_config.filter(|config| config.is_flag_enabled()),
+                shape_request,
+            ) && !invalid_subcommand_path
+                && !invalid_shape_arg
+            {
+                let subcommand_path = if let Some(subcommand_field) =
+                    self.config.schema.args().subcommand_field_name()
+                {
+                    cli_value.extract_subcommand_path(subcommand_field)
+                } else {
+                    Vec::new()
+                };
+
+                let root_shape = self
+                    .config
+                    .help_config
+                    .as_ref()
+                    .and_then(|help| help.root_shape)
+                    .unwrap_or(T::SHAPE);
+                let program_name = self
+                    .config
+                    .help_config
+                    .as_ref()
+                    .and_then(|help| help.program_name.clone())
+                    .or_else(|| {
+                        std::env::args()
+                            .next()
+                            .map(|path| normalize_program_name(&path))
+                    })
+                    .unwrap_or_else(|| "program".to_string());
+
+                let mut current_args = self.config.schema.args();
+                let mut active_shape = root_shape;
+                let mut command_cli_path = vec![program_name];
+
+                for segment in &subcommand_path {
+                    if let Some(sub) = current_args
+                        .subcommands()
+                        .values()
+                        .find(|sub| sub.effective_name() == segment)
+                    {
+                        command_cli_path.push(sub.cli_name().to_string());
+                        active_shape = sub.payload_shape();
+                        current_args = sub.args();
+                    } else {
+                        break;
+                    }
+                }
+
+                let depth = request.depth.unwrap_or(shape_config.default_depth);
+                let text = match shape_config.resolve(active_shape) {
+                    Some(output_shape) => shape_config.format(output_shape, depth),
+                    None => render_undeclared_shape_message(
+                        &command_cli_path.join(" "),
+                        current_args,
+                        should_use_color(),
+                    ),
+                };
+                return DriverOutcome::err(DriverError::Shape { text });
             }
 
             // Check for --version
@@ -409,10 +611,11 @@ impl<T: Facet<'static>> Driver<T> {
                             .and_then(|h| h.program_name.clone())
                             .or_else(|| std::env::args().next())
                             .unwrap_or_else(|| "program".to_string());
-                        let script = generate_completions_for_schema(
+                        let script = generate_completions_for_schema_with_shape(
                             &self.config.schema,
                             shell,
                             &program_name,
+                            shape_config,
                         );
                         return DriverOutcome::err(DriverError::Completions { script });
                     }
@@ -624,6 +827,7 @@ impl<T: Facet<'static>> Driver<T> {
                     &[],
                     &help_config,
                     &config_file_extensions,
+                    shape_config,
                 );
                 return DriverOutcome::err(DriverError::Help {
                     text: help,
@@ -667,6 +871,7 @@ impl<T: Facet<'static>> Driver<T> {
                     &subcommand_path,
                     &help_config,
                     &config_file_extensions,
+                    shape_config,
                 );
                 return DriverOutcome::err(DriverError::Help {
                     text: help,
@@ -710,6 +915,7 @@ impl<T: Facet<'static>> Driver<T> {
                     &subcommand_path,
                     &help_config,
                     &config_file_extensions,
+                    shape_config,
                 );
 
                 // Build the Ariadne corrected-command suggestion so the user
@@ -1086,6 +1292,7 @@ impl<T> DriverOutcome<T> {
     /// | `--version` passed | Prints version to stdout, exits with code 0 |
     /// | `--completions` passed | Prints shell script to stdout, exits with code 0 |
     /// | `--export-jsonschemas` passed | Writes schemas, prints paths to stdout, exits with code 0 |
+    /// | `--shape` passed (opt-in) | Prints command output shape to stdout, exits with code 0 |
     /// | Parse failed | Prints diagnostics to stderr, exits with code 1 |
     ///
     /// # Example
@@ -1135,6 +1342,10 @@ impl<T> DriverOutcome<T> {
                 std::process::exit(0);
             }
             Err(DriverError::Version { text }) => {
+                println!("{}", text);
+                std::process::exit(0);
+            }
+            Err(DriverError::Shape { text }) => {
                 println!("{}", text);
                 std::process::exit(0);
             }
@@ -1569,7 +1780,8 @@ fn is_auto_detect_sentinel(value: &ConfigValue) -> bool {
 /// This enum covers two distinct cases:
 ///
 /// - **Early exits** ([`Help`](Self::Help), [`Version`](Self::Version),
-///   [`Completions`](Self::Completions), [`JsonSchemasExported`](Self::JsonSchemasExported)) —
+///   [`Completions`](Self::Completions), [`JsonSchemasExported`](Self::JsonSchemasExported),
+///   [`Shape`](Self::Shape)) —
 ///   the user asked for something other than running the program. These have exit code 0
 ///   and are "errors" only in the sense that no `T` was produced.
 ///
@@ -1589,6 +1801,7 @@ fn is_auto_detect_sentinel(value: &ConfigValue) -> bool {
 /// | `Version` | 0 | Early exit |
 /// | `Completions` | 0 | Early exit |
 /// | `JsonSchemasExported` | 0 | Early exit |
+/// | `Shape` | 0 | Early exit |
 /// | `Failed` | 1 | Error |
 /// | `Builder` | 1 | Error |
 /// | `JsonSchemaExport` | 1 | Error |
@@ -1704,6 +1917,16 @@ pub enum DriverError {
         text: String,
     },
 
+    /// Output shape inspection was requested (via opt-in `--shape` / `--shape=<N>`).
+    ///
+    /// Exit code: 0
+    ///
+    /// This is a "successful" exit - the user asked for the command's output shape and got it.
+    Shape {
+        /// Formatted output shape description ready to print to stdout.
+        text: String,
+    },
+
     /// JSON Schema files were exported.
     ///
     /// Exit code: 0
@@ -1745,6 +1968,7 @@ impl DriverError {
             DriverError::HtmlHelpFailed { .. } => 1,
             DriverError::Completions { .. } => 0,
             DriverError::Version { .. } => 0,
+            DriverError::Shape { .. } => 0,
             DriverError::JsonSchemasExported { .. } => 0,
             DriverError::JsonSchemaExport { .. } => 1,
             DriverError::EnvSubst { .. } => 1,
@@ -1765,6 +1989,19 @@ impl DriverError {
     pub fn help_text(&self) -> Option<&str> {
         match self {
             DriverError::Help { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Returns true if this is an output-shape inspection request.
+    pub fn is_shape(&self) -> bool {
+        matches!(self, DriverError::Shape { .. })
+    }
+
+    /// Returns the output-shape text if this is an output-shape inspection request.
+    pub fn shape_text(&self) -> Option<&str> {
+        match self {
+            DriverError::Shape { text } => Some(text),
             _ => None,
         }
     }
@@ -1790,6 +2027,7 @@ impl std::fmt::Display for DriverError {
             }
             DriverError::Completions { script } => write!(f, "{}", script),
             DriverError::Version { text } => write!(f, "{}", text),
+            DriverError::Shape { text } => write!(f, "{}", text),
             DriverError::JsonSchemasExported { paths } => {
                 writeln!(f, "Wrote JSON Schema files:")?;
                 for path in paths {
@@ -1822,6 +2060,9 @@ impl std::process::Termination for DriverError {
                 }
             }
             DriverError::Version { text } => {
+                println!("{}", text);
+            }
+            DriverError::Shape { text } => {
                 println!("{}", text);
             }
             DriverError::Completions { script } => {

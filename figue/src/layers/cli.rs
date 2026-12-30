@@ -43,6 +43,7 @@ use crate::schema::{
     ArgKind, ArgLevelSchema, ArgSchema, ConfigStructSchema, ConfigValueSchema, NamedValueMode,
     Schema, Subcommand,
 };
+use crate::shape::{BuiltinShapeCommand, ShapeRequest};
 use crate::value_builder::{LeafValue, ValueBuilder};
 
 // ============================================================================
@@ -139,10 +140,22 @@ impl CliConfigBuilder {
 /// This handles both:
 /// - `schema.args`: top-level flags, positionals, subcommands
 /// - `schema.config` overrides: `--config.port 8080` style dotted paths
+#[cfg(any(test, feature = "arbitrary"))]
 pub(crate) fn parse_cli(schema: &Schema, cli_config: &CliConfig) -> CliParseOutput {
+    parse_cli_with_shape(schema, cli_config, false, false)
+}
+
+/// Parse CLI arguments with optional opt-in `--shape` flag and top-level
+/// `shape` command recognition.
+pub(crate) fn parse_cli_with_shape(
+    schema: &Schema,
+    cli_config: &CliConfig,
+    shape_flag_enabled: bool,
+    shape_command_enabled: bool,
+) -> CliParseOutput {
     let args = cli_config.resolve_args();
     let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let mut ctx = ParseContext::new(&args, schema);
+    let mut ctx = ParseContext::new(&args, schema, shape_flag_enabled, shape_command_enabled);
     ctx.parse();
     ctx.into_output()
 }
@@ -234,10 +247,25 @@ struct ParseContext<'a> {
     help_list_mode: Option<HelpListMode>,
     /// Whether parsing recovered past an invalid token at a command level.
     invalid_subcommand_path: bool,
+    /// Whether the opt-in `--shape` meta-flag is enabled for this invocation.
+    shape_flag_enabled: bool,
+    /// Whether the opt-in top-level `shape` command is enabled for this invocation.
+    shape_command_enabled: bool,
+    /// Parsed `--shape` / `--shape=<N>` request, if any.
+    shape_request: Option<ShapeRequest>,
+    /// Whether a `--shape=<...>` flag received an invalid depth value.
+    invalid_shape_arg: bool,
+    /// Parsed opt-in top-level `shape` command (`shape list` / `shape show`), if invoked.
+    shape_command: Option<BuiltinShapeCommand>,
 }
 
 impl<'a> ParseContext<'a> {
-    fn new(args: &'a [&'a str], schema: &'a Schema) -> Self {
+    fn new(
+        args: &'a [&'a str],
+        schema: &'a Schema,
+        shape_flag_enabled: bool,
+        shape_command_enabled: bool,
+    ) -> Self {
         // Compute byte offsets for each argument in the flattened string
         // When args are joined with spaces: "arg0 arg1 arg2"
         // arg0 starts at 0, arg1 starts at len(arg0)+1, etc.
@@ -275,6 +303,11 @@ impl<'a> ParseContext<'a> {
             config_file_paths: IndexMap::default(),
             help_list_mode: None,
             invalid_subcommand_path: false,
+            shape_flag_enabled,
+            shape_command_enabled,
+            shape_request: None,
+            invalid_shape_arg: false,
+            shape_command: None,
         }
     }
 
@@ -431,6 +464,8 @@ impl<'a> ParseContext<'a> {
                 None,
                 inline_value,
             );
+        } else if self.shape_flag_enabled && flag_name == "shape" {
+            self.parse_shape_flag(arg, inline_value);
         } else if let Some(negated_name) = flag_name.strip_prefix("no-") {
             if let Some((_effective_name, arg_schema)) = level.args().get(negated_name)
                 && matches!(arg_schema.named_value_mode(), Some(NamedValueMode::BoolFlag))
@@ -482,6 +517,44 @@ impl<'a> ParseContext<'a> {
             self.emit_error(format!("unknown flag: --{}{}", flag_name, suggestion));
             self.index += 1;
         }
+    }
+
+    /// Parse the opt-in `--shape` / `--shape=<DEPTH>` meta-flag.
+    ///
+    /// Inline `=<DEPTH>` is the only way to override depth; `--shape` never
+    /// consumes a following token so subcommands and positional arguments stay intact.
+    fn parse_shape_flag(&mut self, arg: &str, inline_value: Option<&str>) {
+        match inline_value {
+            None => {
+                self.shape_request = Some(ShapeRequest { depth: None });
+            }
+            Some(raw) => {
+                let eq_pos = arg.find('=').unwrap_or(0) + 1;
+                let value_span = if raw.is_empty() {
+                    self.current_span()
+                } else {
+                    self.span_within_current(eq_pos, raw.len())
+                };
+                match raw.parse::<usize>() {
+                    Ok(depth) if depth >= 1 => {
+                        self.shape_request = Some(ShapeRequest { depth: Some(depth) });
+                    }
+                    _ => {
+                        self.invalid_shape_arg = true;
+                        let message = if raw.is_empty() {
+                            "flag --shape= requires a positive integer depth (e.g. --shape=2)"
+                                .to_string()
+                        } else {
+                            format!(
+                                "invalid depth '{raw}' for --shape: expected a positive integer (e.g. --shape=1, --shape=2)"
+                            )
+                        };
+                        self.emit_error_at(message, value_span);
+                    }
+                }
+            }
+        }
+        self.index += 1;
     }
 
     fn config_override_flag_name<'b>(
@@ -1140,18 +1213,218 @@ impl<'a> ParseContext<'a> {
     }
 
     fn try_parse_subcommand(&mut self, level: &'a ArgLevelSchema) -> bool {
-        let Some(field_name) = level.subcommand_field_name() else {
-            return self.try_parse_help_pseudo_subcommand(level);
-        };
-
         let arg = self.args[self.index];
 
-        let Some(subcommand) = level.find_subcommand(arg) else {
-            return self.try_parse_help_pseudo_subcommand(level);
+        if let Some(field_name) = level.subcommand_field_name()
+            && let Some(subcommand) = level.find_subcommand(arg)
+        {
+            self.consume_subcommand(level, field_name, subcommand, arg);
+            return true;
+        }
+
+        if !self.positional_only
+            && self.parent_stack.is_empty()
+            && self.shape_command_enabled
+            && arg == "shape"
+            && level.find_subcommand("shape").is_none()
+        {
+            self.parse_builtin_shape_command();
+            return true;
+        }
+
+        self.try_parse_help_pseudo_subcommand(level)
+    }
+
+    /// Parse the opt-in top-level `shape` command (`shape list`, `shape show <NAME>`).
+    fn parse_builtin_shape_command(&mut self) {
+        self.index += 1;
+
+        if self.index >= self.args.len() {
+            self.shape_command = Some(BuiltinShapeCommand::Help { subcommand: None });
+            return;
+        }
+
+        let sub = self.args[self.index];
+        match sub {
+            "--help" | "-h" => {
+                self.shape_command = Some(BuiltinShapeCommand::Help { subcommand: None });
+                self.index = self.args.len();
+            }
+            "help" => {
+                let target = self.args.get(self.index + 1).copied();
+                let subcommand = match target {
+                    Some("list") => Some("list"),
+                    Some("show") => Some("show"),
+                    _ => None,
+                };
+                self.shape_command = Some(BuiltinShapeCommand::Help { subcommand });
+                self.index = self.args.len();
+            }
+            "list" => {
+                self.index += 1;
+                let mut filter: Option<String> = None;
+                let mut positional_only = false;
+
+                while self.index < self.args.len() {
+                    let arg = self.args[self.index];
+                    if arg == "--" && !positional_only {
+                        positional_only = true;
+                        self.index += 1;
+                        continue;
+                    }
+                    if !positional_only && (arg == "--help" || arg == "-h") {
+                        self.shape_command = Some(BuiltinShapeCommand::Help {
+                            subcommand: Some("list"),
+                        });
+                        self.index = self.args.len();
+                        return;
+                    }
+                    if !positional_only && arg.starts_with('-') && arg.len() > 1 {
+                        self.emit_error(format!("unknown flag: {arg}"));
+                        self.index += 1;
+                        continue;
+                    }
+                    if filter.is_none() {
+                        filter = Some(arg.to_string());
+                    } else {
+                        self.emit_error(format!("unexpected positional argument: {arg}"));
+                    }
+                    self.index += 1;
+                }
+
+                self.shape_command = Some(BuiltinShapeCommand::List { filter });
+            }
+            "show" => {
+                let show_span = self.current_span();
+                self.index += 1;
+                let mut name: Option<String> = None;
+                let mut name_span: Option<crate::span::Span> = None;
+                let mut depth: Option<usize> = None;
+                let mut positional_only = false;
+
+                while self.index < self.args.len() {
+                    let arg = self.args[self.index];
+                    if arg == "--" && !positional_only {
+                        positional_only = true;
+                        self.index += 1;
+                        continue;
+                    }
+                    if !positional_only && (arg == "--help" || arg == "-h") {
+                        self.shape_command = Some(BuiltinShapeCommand::Help {
+                            subcommand: Some("show"),
+                        });
+                        self.index = self.args.len();
+                        return;
+                    }
+                    if !positional_only
+                        && (arg == "--depth"
+                            || arg.starts_with("--depth=")
+                            || arg == "-d"
+                            || arg.starts_with("-d="))
+                    {
+                        self.parse_builtin_shape_depth(arg, &mut depth);
+                        continue;
+                    }
+                    if !positional_only && arg.starts_with('-') && arg.len() > 1 {
+                        let flag_name = arg.trim_start_matches('-').split('=').next().unwrap_or("");
+                        let suggestion = crate::suggest::suggest_flag(flag_name, ["depth", "help"]);
+                        self.emit_error(format!("unknown flag: {arg}{suggestion}"));
+                        self.index += 1;
+                        continue;
+                    }
+                    if name.is_none() {
+                        let span = self.current_span();
+                        name = Some(arg.to_string());
+                        name_span = Some(crate::span::Span::new(
+                            span.offset as usize,
+                            span.len as usize,
+                        ));
+                    } else {
+                        self.emit_error(format!("unexpected positional argument: {arg}"));
+                    }
+                    self.index += 1;
+                }
+
+                if let Some(name) = name {
+                    self.shape_command = Some(BuiltinShapeCommand::Show {
+                        name,
+                        name_span,
+                        depth,
+                    });
+                } else {
+                    self.emit_error_at(
+                        "missing required argument <NAME> for `shape show`".to_string(),
+                        show_span,
+                    );
+                }
+            }
+            _ => {
+                if sub.starts_with('-') && sub.len() > 1 {
+                    self.emit_error(format!("unknown flag: {sub}"));
+                } else {
+                    let suggestion = crate::suggest::suggest_subcommand(
+                        sub,
+                        [("list", "list"), ("show", "show")],
+                    );
+                    self.emit_error(format!(
+                        "unknown subcommand '{sub}' for 'shape'{suggestion} (expected 'list' or 'show')"
+                    ));
+                }
+                self.index = self.args.len();
+            }
+        }
+    }
+
+    fn parse_builtin_shape_depth(&mut self, arg: &str, depth: &mut Option<usize>) {
+        let flag_span = self.current_span();
+        let (raw, value_span) = if let Some(eq_pos) = arg.find('=') {
+            let raw = &arg[eq_pos + 1..];
+            let span = if raw.is_empty() {
+                flag_span
+            } else {
+                self.span_within_current(eq_pos + 1, raw.len())
+            };
+            self.index += 1;
+            (raw, span)
+        } else {
+            self.index += 1;
+            if self.index >= self.args.len() {
+                self.emit_error_at(
+                    format!("flag {arg} requires a positive integer depth"),
+                    flag_span,
+                );
+                return;
+            }
+            let raw = self.args[self.index];
+            let span = self.current_span();
+            self.index += 1;
+            (raw, span)
         };
 
-        self.consume_subcommand(level, field_name, subcommand, arg);
-        true
+        if depth.is_some() {
+            self.emit_error_at(
+                "argument --depth was provided multiple times, but only one value is allowed"
+                    .to_string(),
+                Self::union_span(flag_span, value_span),
+            );
+            return;
+        }
+
+        match raw.parse::<usize>() {
+            Ok(parsed) if parsed >= 1 => {
+                *depth = Some(parsed);
+            }
+            _ => {
+                let message = if raw.is_empty() {
+                    "flag --depth= requires a positive integer depth (e.g. --depth=2)".to_string()
+                } else {
+                    format!(
+                        "invalid depth '{raw}' for --depth: expected a positive integer (e.g. --depth 1, --depth 2)"
+                    )
+                };
+                self.emit_error_at(message, value_span);
+            }
+        }
     }
 
     fn try_parse_help_pseudo_subcommand(&mut self, level: &ArgLevelSchema) -> bool {
@@ -1400,13 +1673,23 @@ impl<'a> ParseContext<'a> {
             }
         }
 
+        if self.shape_flag_enabled {
+            push_unique("shape".to_string());
+        }
+
         flags
     }
 
     /// If the level expects subcommands, try to suggest a similar subcommand name.
     fn suggest_subcommand_if_expected(&self, arg: &str, level: &ArgLevelSchema) -> String {
-        // Only suggest if this level has subcommands defined
-        if level.subcommand_field_name().is_none() || level.subcommands().is_empty() {
+        let include_builtin_shape = self.parent_stack.is_empty()
+            && self.shape_command_enabled
+            && level.find_subcommand("shape").is_none();
+
+        // Only suggest if this level has subcommands defined (or built-in `shape`)
+        if (level.subcommand_field_name().is_none() || level.subcommands().is_empty())
+            && !include_builtin_shape
+        {
             return String::new();
         }
 
@@ -1416,6 +1699,9 @@ impl<'a> ParseContext<'a> {
             for alias in subcommand.aliases() {
                 spellings_to_canonical.push((alias.as_str(), subcommand.cli_name()));
             }
+        }
+        if include_builtin_shape {
+            spellings_to_canonical.push(("shape", "shape"));
         }
 
         crate::suggest::suggest_subcommand(arg, spellings_to_canonical)
@@ -1725,6 +2011,9 @@ impl<'a> ParseContext<'a> {
                 help_list_mode: self.help_list_mode,
             },
             invalid_subcommand_path: self.invalid_subcommand_path,
+            shape_request: self.shape_request,
+            invalid_shape_arg: self.invalid_shape_arg,
+            shape_command: self.shape_command,
         }
     }
 }
