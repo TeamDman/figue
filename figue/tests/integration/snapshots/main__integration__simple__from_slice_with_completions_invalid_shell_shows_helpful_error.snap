@@ -16,4 +16,4 @@ completions......... slartibartfast.. --completions
 export_jsonschemas.. <default>....... DEFAULT
 
 Run with --help for usage information.
-Error: unknown shell 'slartibartfast', valid values are: bash, zsh, fish
+Error: unknown shell 'slartibartfast', valid values are: bash, zsh, fish, powershell, pwsh

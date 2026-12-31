@@ -17,6 +17,13 @@ Figue rc.5 only updates these dependency pins; its parsing behavior is unchanged
 Teamy version numbers do not promise interchangeability with upstream.
 Breaking changes for fork consumers still require an appropriate fork release.
 
+## Changes in this checkout
+
+- `Shell::PowerShell` generates a native completer through `--completions
+  powershell` or `--completions pwsh`. See the [PowerShell setup
+  instructions](figue/README.md#powershell-completions). Enum help and
+  completion choices include native Facet aliases.
+
 ## Changes carried on teamy-main
 
 - Terminal and HTML help reject invalid command paths instead of describing a

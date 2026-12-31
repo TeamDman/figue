@@ -1,7 +1,8 @@
 //! Shell completion script generation for command-line interfaces.
 //!
-//! This module generates completion scripts for various shells (bash, zsh, fish)
-//! based on Schema metadata built from Facet types.
+//! Generate Bash, Zsh, Fish and PowerShell completions from Facet schemas.
+
+mod powershell;
 
 use heck::ToKebabCase;
 use std::string::String;
@@ -20,14 +21,34 @@ pub enum Shell {
     Zsh,
     /// Fish shell
     Fish,
+    /// Windows PowerShell and PowerShell Core (`powershell` or `pwsh`).
+    #[facet(rename = "powershell", alias = "pwsh")]
+    PowerShell,
 }
 
 impl Shell {
+    pub(crate) const NAMES: [&str; 5] = ["bash", "zsh", "fish", "powershell", "pwsh"];
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "bash" => Some(Self::Bash),
+            "zsh" => Some(Self::Zsh),
+            "fish" => Some(Self::Fish),
+            "powershell" | "pwsh" => Some(Self::PowerShell),
+            _ => None,
+        }
+    }
+
     /// Detect the current shell using environment variables.
+    ///
+    /// Prefer an explicit shell when `SHELL` describes a different login shell.
+    /// `PSModulePath` alone is inherited by other programs on Windows.
     pub fn detect() -> Option<Self> {
         use std::env::var;
-        let shell = var("SHELL").ok().unwrap_or_default();
-        if shell.ends_with("bash") || var("BASH_VERSION").is_ok_and(|ver| !ver.is_empty()) {
+        let shell = var("SHELL").unwrap_or_default();
+        if Self::is_powershell(&shell) {
+            Some(Self::PowerShell)
+        } else if shell.ends_with("bash") || var("BASH_VERSION").is_ok_and(|ver| !ver.is_empty()) {
             Some(Self::Bash)
         } else if shell.ends_with("fish") || var("FISH_VERSION").is_ok_and(|ver| !ver.is_empty()) {
             Some(Self::Fish)
@@ -36,6 +57,16 @@ impl Shell {
         } else {
             None
         }
+    }
+
+    fn is_powershell(shell: &str) -> bool {
+        let file = shell
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let name = file.strip_suffix(".exe").unwrap_or(&file);
+        Self::from_name(name) == Some(Self::PowerShell)
     }
 }
 
@@ -51,8 +82,8 @@ pub fn generate_completions_for_shape(
     let schema = match Schema::from_shape(shape) {
         Ok(s) => s,
         Err(_) => {
-            // Fall back to a minimal completion script
-            return format!("# Could not generate completions for {program_name}\n");
+            // Keep untrusted program names out of executable script comments.
+            return "# Could not generate completions for this schema\n".to_owned();
         }
     };
 
@@ -65,7 +96,7 @@ pub fn generate_completions_for_schema(
     shell: Shell,
     program_name: &str,
 ) -> String {
-    generate_completions_for_schema_with_shape(schema, shell, program_name, None)
+    generate_completions_for_schema_with_shape(schema, shell, program_name, None, None)
 }
 
 /// Generate shell completion script from a schema, optionally including the
@@ -74,8 +105,10 @@ pub(crate) fn generate_completions_for_schema_with_shape(
     schema: &Schema,
     shell: Shell,
     program_name: &str,
-    shape_config: Option<&ShapeConfig>,
+    invoked_as: Option<&str>,
+    shape: Option<(&ShapeConfig, &'static facet_core::Shape)>,
 ) -> String {
+    let shape_config = shape.map(|(config, _)| config);
     let include_shape_flag = shape_config.is_some_and(ShapeConfig::is_flag_enabled);
     let builtin_shape_sub = shape_config
         .filter(|config| {
@@ -101,6 +134,22 @@ pub(crate) fn generate_completions_for_schema_with_shape(
             include_shape_flag,
             builtin_shape_sub.as_ref(),
         ),
+        Shell::PowerShell => {
+            let catalogue = match (shape, &builtin_shape_sub) {
+                (Some((config, root)), Some(_)) => {
+                    crate::shape::collect_shape_catalogue(schema, root, config)
+                }
+                _ => Vec::new(),
+            };
+            powershell::generate(
+                schema,
+                program_name,
+                invoked_as,
+                include_shape_flag,
+                builtin_shape_sub.as_ref(),
+                &catalogue,
+            )
+        }
     }
 }
 
@@ -694,7 +743,9 @@ fn generate_fish_subcommands(
 
 // === Helper types and functions ===
 
-struct FlagInfo {
+struct FlagInfo<'a> {
+    /// Synthetic flags such as `--shape` have no declared argument.
+    arg: Option<&'a ArgSchema>,
     long: String,
     aliases: Vec<String>,
     short: Option<char>,
@@ -720,13 +771,22 @@ impl SubcommandInfo {
 /// This uses the Schema which already has:
 /// - Flattened fields at the correct level
 /// - Renames applied (effective names)
-fn collect_options(
-    args: &ArgLevelSchema,
+fn collect_options<'a>(
+    args: &'a ArgLevelSchema,
     include_shape: bool,
     extra_subcommand: Option<&Subcommand>,
-) -> (Vec<FlagInfo>, Vec<SubcommandInfo>) {
+) -> (Vec<FlagInfo<'a>>, Vec<SubcommandInfo>) {
+    let subcommands = args
+        .subcommands()
+        .values()
+        .chain(extra_subcommand)
+        .map(subcommand_to_info)
+        .collect();
+    (collect_flags(args, include_shape), subcommands)
+}
+
+fn collect_flags(args: &ArgLevelSchema, include_shape: bool) -> Vec<FlagInfo<'_>> {
     let mut flags = Vec::new();
-    let mut subcommands = Vec::new();
 
     // Collect flags from args (Schema already handles flatten)
     for (name, arg) in args.args() {
@@ -741,6 +801,7 @@ fn collect_options(
             .any(|flag| flag.long == "shape" || flag.aliases.iter().any(|alias| alias == "shape"))
     {
         flags.push(FlagInfo {
+            arg: None,
             long: "shape".to_string(),
             aliases: Vec::new(),
             short: None,
@@ -749,25 +810,17 @@ fn collect_options(
         });
     }
 
-    // Collect subcommands (Schema already handles renames via cli_name)
-    for sub in args.subcommands().values() {
-        subcommands.push(subcommand_to_info(sub));
-    }
-
-    if let Some(sub) = extra_subcommand {
-        subcommands.push(subcommand_to_info(sub));
-    }
-
-    (flags, subcommands)
+    flags
 }
 
 /// Convert an ArgSchema to FlagInfo.
-fn arg_to_flag(name: &str, arg: &ArgSchema) -> FlagInfo {
+fn arg_to_flag<'a>(name: &str, arg: &'a ArgSchema) -> FlagInfo<'a> {
     let value_mode = arg
         .named_value_mode()
         .expect("arg_to_flag called on a non-named argument");
 
     FlagInfo {
+        arg: Some(arg),
         long: name.to_kebab_case(),
         aliases: arg.aliases().to_vec(),
         short: arg.kind().short(),
@@ -791,6 +844,21 @@ mod tests {
     use super::*;
     use facet::Facet;
     use figue_attrs as args;
+
+    #[test]
+    fn detects_powershell_executable_names() {
+        for path in [
+            "pwsh",
+            "/usr/bin/pwsh",
+            r"C:\Program Files\PowerShell\7\pwsh.EXE",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.exe",
+        ] {
+            assert!(Shell::is_powershell(path), "{path}");
+        }
+        for path in ["", "/bin/bash", "notpwsh", "pwsh-wrapper.exe"] {
+            assert!(!Shell::is_powershell(path), "{path}");
+        }
+    }
 
     /// Common arguments that can be flattened into other structs
     #[derive(Facet)]

@@ -2854,45 +2854,56 @@ fn config_file_extension_list(extensions: &[&str]) -> String {
         .join(", ")
 }
 
-struct ConfigOverrideHelpItem {
-    flag: String,
-    placeholder: String,
-    help: Option<String>,
+/// The same configuration override paths feed terminal help and completions.
+/// Keep the value schema here so consumers never have to parse a placeholder.
+pub(crate) struct ConfigOverrideHelpItem<'a> {
+    pub(crate) flag: String,
+    pub(crate) value: &'a ConfigValueSchema,
+    pub(crate) help: Option<&'a str>,
 }
 
 fn write_config_override_help(
     out: &mut String,
-    item: &ConfigOverrideHelpItem,
+    item: &ConfigOverrideHelpItem<'_>,
     config: &HelpConfig,
 ) {
+    let placeholder = match item.value.inner_if_option() {
+        ConfigValueSchema::Enum(schema) => schema
+            .variants()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(","),
+        value => value.type_identifier().to_uppercase(),
+    };
     out.push_str("        ");
     out.push_str(&format!(
         "{} <{}>",
         item.flag.if_supports_color(Stdout, |text| text.green()),
-        item.placeholder
+        placeholder
     ));
     out.push('\n');
 
-    if let Some(help) = &item.help {
+    if let Some(help) = item.help {
         out.push_str(&wrap_text(help, "            ", config.width));
         out.push('\n');
     }
 }
 
-fn config_override_help_items(
+pub(crate) fn config_override_help_items<'a>(
     config_flag: &str,
-    config_root: &ConfigStructSchema,
-) -> Vec<ConfigOverrideHelpItem> {
+    config_root: &'a ConfigStructSchema,
+) -> Vec<ConfigOverrideHelpItem<'a>> {
     let mut items = Vec::new();
     collect_config_struct_overrides(config_flag, config_root, Vec::new(), &mut items);
     items
 }
 
-fn collect_config_struct_overrides(
+fn collect_config_struct_overrides<'a>(
     config_flag: &str,
-    config_struct: &ConfigStructSchema,
+    config_struct: &'a ConfigStructSchema,
     path: Vec<String>,
-    items: &mut Vec<ConfigOverrideHelpItem>,
+    items: &mut Vec<ConfigOverrideHelpItem<'a>>,
 ) {
     for (field_name, field) in config_struct.fields() {
         let mut field_path = path.clone();
@@ -2901,22 +2912,27 @@ fn collect_config_struct_overrides(
     }
 }
 
-fn collect_config_field_override(
+fn collect_config_field_override<'a>(
     config_flag: &str,
     path: Vec<String>,
-    field: &ConfigFieldSchema,
-    items: &mut Vec<ConfigOverrideHelpItem>,
+    field: &'a ConfigFieldSchema,
+    items: &mut Vec<ConfigOverrideHelpItem<'a>>,
 ) {
-    let help = field.docs().summary().map(str::to_string);
-    collect_config_value_overrides(config_flag, path, field.value(), help, items);
+    collect_config_value_overrides(
+        config_flag,
+        path,
+        field.value(),
+        field.docs().summary(),
+        items,
+    );
 }
 
-fn collect_config_value_overrides(
+fn collect_config_value_overrides<'a>(
     config_flag: &str,
     path: Vec<String>,
-    value: &ConfigValueSchema,
-    help: Option<String>,
-    items: &mut Vec<ConfigOverrideHelpItem>,
+    value: &'a ConfigValueSchema,
+    help: Option<&'a str>,
+    items: &mut Vec<ConfigOverrideHelpItem<'a>>,
 ) {
     match value.inner_if_option() {
         ConfigValueSchema::Struct(config_struct) => {
@@ -2934,7 +2950,6 @@ fn collect_config_value_overrides(
             );
         }
         ConfigValueSchema::Enum(enum_schema) => {
-            let variants: Vec<&str> = enum_schema.variants().keys().map(String::as_str).collect();
             if enum_schema
                 .variants()
                 .values()
@@ -2942,8 +2957,8 @@ fn collect_config_value_overrides(
             {
                 items.push(ConfigOverrideHelpItem {
                     flag: config_override_flag(config_flag, &path),
-                    placeholder: variants.join(","),
-                    help: help.clone(),
+                    value,
+                    help,
                 });
             }
 
@@ -2960,7 +2975,7 @@ fn collect_config_value_overrides(
         ConfigValueSchema::Leaf(_) => {
             items.push(ConfigOverrideHelpItem {
                 flag: config_override_flag(config_flag, &path),
-                placeholder: value.type_identifier().to_uppercase(),
+                value,
                 help,
             });
         }

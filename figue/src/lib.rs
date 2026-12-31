@@ -446,7 +446,9 @@ pub fn from_slice<T: Facet<'static>>(args: &[&str]) -> DriverOutcome<T> {
 /// - `--help` / `-h`: Shows help and exits with code 0
 /// - `--html-help`: Opens HTML help in the browser and exits with code 0
 /// - `--version` / `-V`: Shows version and exits with code 0
-/// - `--completions <SHELL>`: Generates shell completions and exits with code 0
+/// - `--completions <SHELL>`: Generates shell completions and exits with code 0.
+///   Use `powershell` or `pwsh` for a native PowerShell script. Save the output
+///   to a local `.ps1` file and dot-source it in the desired session.
 /// - `--export-jsonschemas <DIR>`: Writes one JSON Schema file per config root and exits with code 0
 ///
 /// # Setting the Version
@@ -578,7 +580,7 @@ mod tests {
             "help should contain --completions"
         );
         assert!(
-            help.contains("<bash,zsh,fish>"),
+            help.contains("<bash,zsh,fish,powershell,pwsh>"),
             "help should show enum variants for --completions: {}",
             help
         );

@@ -235,7 +235,7 @@ fn default_cli_without_shape_rejects_flag_and_omits_from_help_and_completions() 
         "help must omit --shape when not configured: {text}"
     );
 
-    for shell in ["bash", "zsh", "fish"] {
+    for shell in ["bash", "zsh", "fish", "powershell", "pwsh"] {
         let comp_config = builder::<SingleCmdArgs>()
             .unwrap()
             .cli(|cli| cli.args(["--completions", shell]))
@@ -628,7 +628,7 @@ fn help_and_completions_include_shape_when_configured() {
     assert!(help_plain.contains("--shape[=<DEPTH>]"), "{help_plain}");
     assert!(help_plain.contains("[Default: `3`]"), "{help_plain}");
 
-    for shell in ["bash", "zsh", "fish"] {
+    for shell in ["bash", "zsh", "fish", "powershell", "pwsh"] {
         let comp_config = builder::<NestedCli>()
             .unwrap()
             .cli(|cli| cli.args(["--completions", shell]))
@@ -1050,7 +1050,7 @@ fn shape_command_help_and_completions_integrate_cleanly() {
     assert!(show_plain.contains("[Default: `3`]"), "{show_plain}");
 
     // Completions include `shape` subcommand and its `list`/`show` children across all shells
-    for shell in ["bash", "zsh", "fish"] {
+    for shell in ["bash", "zsh", "fish", "powershell", "pwsh"] {
         let Err(DriverError::Completions { script }) =
             Driver::new(make_config(&["--completions", shell]))
                 .run()

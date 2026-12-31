@@ -392,6 +392,6 @@ fn test_completions_help_shows_enum_variants() {
 
     let help = figue::generate_help::<Args>(&figue::HelpConfig::default());
 
-    // Snapshot the help to show that --completions displays <bash,zsh,fish>
+    // Snapshot the supported shell names and aliases.
     assert_diag_snapshot!(help);
 }

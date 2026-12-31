@@ -604,32 +604,48 @@ impl<T: Facet<'static>> Driver<T> {
             {
                 match extract_shell_from_value(value) {
                     Some(shell) => {
+                        let executable = std::env::args_os().next();
+                        let invoked_as = executable.as_deref().and_then(|name| name.to_str());
                         let program_name = self
                             .config
                             .help_config
                             .as_ref()
-                            .and_then(|h| h.program_name.clone())
-                            .or_else(|| std::env::args().next())
-                            .unwrap_or_else(|| "program".to_string());
+                            .and_then(|h| h.program_name.as_deref())
+                            .or(invoked_as)
+                            .unwrap_or("program");
                         let script = generate_completions_for_schema_with_shape(
                             &self.config.schema,
                             shell,
-                            &program_name,
-                            shape_config,
+                            program_name,
+                            invoked_as,
+                            shape_config.map(|config| {
+                                let root = self
+                                    .config
+                                    .help_config
+                                    .as_ref()
+                                    .and_then(|help| help.root_shape)
+                                    .unwrap_or(T::SHAPE);
+                                (config, root)
+                            }),
                         );
                         return DriverOutcome::err(DriverError::Completions { script });
                     }
                     None => {
                         // Either auto-detection failed or an unknown shell name was given.
                         let msg = if is_auto_detect_sentinel(value) {
-                            "could not auto-detect shell; please specify one of: bash, zsh, fish"
-                                .to_string()
+                            format!(
+                                "could not auto-detect shell; please specify one of: {}",
+                                Shell::NAMES.join(", ")
+                            )
                         } else {
                             let given = match value {
                                 ConfigValue::String(s) => s.value.clone(),
                                 _ => "<unknown>".to_string(),
                             };
-                            format!("unknown shell '{given}', valid values are: bash, zsh, fish")
+                            format!(
+                                "unknown shell '{given}', valid values are: {}",
+                                Shell::NAMES.join(", ")
+                            )
                         };
                         all_diagnostics.push(Diagnostic {
                             message: msg,
@@ -1738,26 +1754,12 @@ impl Severity {
 
 /// Extract a Shell value from a ConfigValue.
 ///
-/// The completions field is `Option<Shell>`, so after CLI parsing we get
-/// either nothing (None) or a string like "bash", "zsh", "fish", or the
-/// sentinel "auto" (injected by the CLI parser when no value was provided).
+/// The CLI supplies the "auto" sentinel when no shell was specified.
 fn extract_shell_from_value(value: &ConfigValue) -> Option<Shell> {
     match value {
-        ConfigValue::String(s) => match s.value.to_lowercase().as_str() {
-            "bash" => Some(Shell::Bash),
-            "zsh" => Some(Shell::Zsh),
-            "fish" => Some(Shell::Fish),
-            // "auto" sentinel: attempt runtime shell detection
-            "auto" => Shell::detect(),
-            _ => None,
-        },
-        // Could also be an enum variant name directly
-        ConfigValue::Enum(e) => match e.value.variant.to_lowercase().as_str() {
-            "bash" => Some(Shell::Bash),
-            "zsh" => Some(Shell::Zsh),
-            "fish" => Some(Shell::Fish),
-            _ => None,
-        },
+        ConfigValue::String(s) if s.value.eq_ignore_ascii_case("auto") => Shell::detect(),
+        ConfigValue::String(s) => Shell::from_name(&s.value),
+        ConfigValue::Enum(e) => Shell::from_name(&e.value.variant),
         _ => None,
     }
 }

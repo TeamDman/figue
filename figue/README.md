@@ -59,6 +59,43 @@ Ok(())
 
 The entry point of figue is [`builder`] — let yourself be guided from there.
 
+## PowerShell completions
+
+For a CLI built from this checkout, flatten `figue::FigueBuiltins` into the
+argument struct to expose `--completions`. Replace `myapp` with the name of
+your trusted executable. Save its output in a local file, inspect it, then
+dot-source it in the session where you want completions.
+
+```powershell
+myapp --completions pwsh | Set-Content -Encoding utf8 -LiteralPath .\myapp-completions.ps1
+if ($LASTEXITCODE -ne 0) { throw 'Completion generation failed' }
+Get-Content -LiteralPath .\myapp-completions.ps1
+. .\myapp-completions.ps1
+```
+
+`--completions powershell` produces the same script. Omitting the shell uses
+environment detection, including `SHELL` paths ending in `pwsh` or `powershell`
+with an optional `.exe`. Prefer the explicit spelling when `SHELL` is unset
+or points at another shell.
+
+Type `myapp --completions p` and press Tab. The native completer uses the
+generated command tree, including subcommand aliases, inherited options,
+enum values, config paths and any enabled shape catalogue. It registers
+the configured program name and the executable name, each with and without
+`.exe`, plus aliases already defined for that executable.
+It does not start the CLI on Tab or edit your profile. Dot-source the file
+again in a new session and regenerate it when the CLI changes.
+
+PowerShell 7 supports short option prefixes and attached values. In Windows
+PowerShell 5.1, start a long option with at least one letter (e.g. `--he`)
+or put a space after a short option to complete its value. The older host
+skips native completion for some tokens such as a bare `--`. Loading a
+local script requires an execution policy that permits it.
+
+Library callers can use `figue::generate_completions_for_shape(Args::SHAPE,
+figue::Shell::PowerShell, "myapp")`. Use the driver to include the application's
+opt-in `--shape` flag and `shape list` / `shape show` commands.
+
 ## Color
 
 Color is enabled by default if the terminal supports it. It is disabled when the

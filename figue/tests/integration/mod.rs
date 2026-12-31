@@ -8,6 +8,7 @@ mod help_command_path;
 mod inherited_help;
 mod json_schema;
 mod layered;
+mod powershell;
 mod schema_defaults;
 mod sequence;
 mod short_chaining;

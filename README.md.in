@@ -48,6 +48,7 @@ records those changes and separates behavior now shared with upstream.
 
 - [Fork API documentation](https://docs.rs/teamy-figue)
 - [Crate README and example](figue/README.md)
+- [PowerShell completion setup for this checkout](figue/README.md#powershell-completions)
 - [Upstream guide](https://figue.bearcove.eu), for behavior shared with upstream
 - [Publication instructions](PUBLISHING.md)
 

@@ -471,7 +471,45 @@ fn transparent_scalar_shape(mut shape: &'static Shape) -> Option<&'static Shape>
 }
 
 fn enum_variants(enum_type: EnumType) -> Vec<String> {
-    enum_type.variants.iter().map(variant_cli_name).collect()
+    variant_names(enum_type.variants.iter(), |variant| {
+        variant
+            .rename
+            .map(str::to_owned)
+            .unwrap_or_else(|| variant_cli_name(variant))
+    })
+}
+
+/// Help conventionally displays kebab-case, but Facet's value parser looks up
+/// the exact effective name. Only unit variants fit in a single argument.
+pub(crate) fn enum_value_names(shape: &Shape) -> Vec<String> {
+    let Type::User(UserType::Enum(ty)) = &shape.ty else {
+        return Vec::new();
+    };
+    variant_names(
+        ty.variants
+            .iter()
+            .filter(|variant| variant.data.fields.is_empty()),
+        |variant| variant.effective_name().to_owned(),
+    )
+}
+
+fn variant_names<'a>(
+    variants: impl Iterator<Item = &'a Variant> + Clone,
+    canonical: impl Fn(&Variant) -> String,
+) -> Vec<String> {
+    // Facet looks up canonical names first and accepts native aliases verbatim.
+    let mut names: indexmap::IndexSet<_> = variants.clone().map(canonical).collect();
+    for variant in variants {
+        for attr in variant.attributes {
+            if attr.ns().is_none()
+                && attr.key() == "alias"
+                && let Some(alias) = attr.get_as::<&str>()
+            {
+                names.insert((*alias).to_owned());
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 fn variant_cli_name(variant: &Variant) -> String {
