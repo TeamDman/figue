@@ -526,3 +526,154 @@ fn pure_inspections_never_open_config_format_or_decode_required_arguments() {
         ));
     }
 }
+
+#[test]
+fn mft_style_flattened_globals_appear_once_and_short_paths_stay_stable() {
+    #[derive(Facet)]
+    struct MftGlobalArgs {
+        /// Enable detailed diagnostics across all operations.
+        #[facet(figue::named, default)]
+        debug: bool,
+        /// Select a diagnostic filter.
+        #[facet(figue::named, default)]
+        log_filter: Option<String>,
+        /// Write diagnostic logs to a file.
+        #[facet(figue::named, default)]
+        log_file: Option<String>,
+        /// Emit structured diagnostics alongside stderr output.
+        #[facet(figue::named, default)]
+        json: Option<String>,
+        /// Stop after a named trace event.
+        #[facet(figue::named, default)]
+        stop_after: Option<String>,
+        /// Stop after the given human-readable duration.
+        #[facet(figue::named, default)]
+        stop_after_duration: Option<String>,
+    }
+    #[derive(Facet)]
+    struct MftCli {
+        #[facet(flatten)]
+        global_args: MftGlobalArgs,
+        #[facet(flatten)]
+        builtins: FigueBuiltins,
+        #[facet(figue::subcommand)]
+        command: MftCommand,
+    }
+    #[derive(Facet)]
+    #[repr(u8)]
+    #[allow(dead_code)]
+    enum MftCommand {
+        /// Scan indexed drives.
+        Sync {
+            #[facet(figue::named, default)]
+            parallel: Option<usize>,
+        },
+        /// Search indexed paths.
+        Query {
+            #[facet(figue::positional)]
+            needle: String,
+        },
+        /// Display current cache status.
+        Status,
+        /// Manage a local background service.
+        Service(Service),
+    }
+    #[derive(Facet)]
+    struct Service {
+        #[facet(figue::subcommand)]
+        operation: ServiceCommand,
+    }
+    #[derive(Facet)]
+    #[repr(u8)]
+    #[allow(dead_code)]
+    enum ServiceCommand {
+        /// Start the service.
+        Start,
+        /// Stop the service.
+        Stop,
+    }
+
+    let config = |args: &[&str]| {
+        builder::<MftCli>()
+            .unwrap()
+            .cli(|cli| cli.args(args.iter().copied()).strict())
+            .help(|help| help.program_name("mft-fixture").version("0.7.1"))
+            .build()
+    };
+
+    let commands = [
+        vec!["sync"],
+        vec!["query"],
+        vec!["status"],
+        vec!["service", "start"],
+        vec!["service", "stop"],
+    ];
+    let verbose_total: usize = commands
+        .iter()
+        .map(|command| {
+            let mut args = command.clone();
+            args.push("--help");
+            let figue::DriverError::Help { text, .. } = Driver::new(config(&args))
+                .run()
+                .into_result()
+                .err()
+                .unwrap()
+            else {
+                panic!("expected help");
+            };
+            text.len()
+        })
+        .sum();
+    let figue::DriverError::Help { text, .. } = Driver::new(config(&["help", "list"]))
+        .run()
+        .into_result()
+        .err()
+        .unwrap()
+    else {
+        panic!("expected catalogue");
+    };
+    for flag in [
+        "--[no-]debug",
+        "--log-filter",
+        "--log-file",
+        "--json",
+        "--stop-after-duration",
+        "--[no-]help",
+        "--[no-]version",
+    ] {
+        assert_eq!(
+            text.matches(flag).count(),
+            1,
+            "missing/duplicate {flag}: {text}"
+        );
+    }
+    assert!(text.contains("mft-fixture service stop") && text.contains("<NEEDLE>"));
+    assert!(
+        text.len() * 2 < verbose_total,
+        "compact {} vs repeated {verbose_total}",
+        text.len()
+    );
+    eprintln!(
+        "MFT-shaped catalogue: {} bytes vs repeated {verbose_total}; reduction {:.1}%",
+        text.len(),
+        (1.0 - text.len() as f64 / verbose_total as f64) * 100.0
+    );
+    let figue::DriverError::Help { text, .. } = Driver::new(config(&["help", "list", "--short"]))
+        .run()
+        .into_result()
+        .err()
+        .unwrap()
+    else {
+        panic!("expected short catalogue");
+    };
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "mft-fixture sync",
+            "mft-fixture query",
+            "mft-fixture status",
+            "mft-fixture service start",
+            "mft-fixture service stop",
+        ]
+    );
+}

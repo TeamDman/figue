@@ -228,16 +228,47 @@ fn root_help_still_matches_direct_generation() {
 }
 
 #[test]
-fn full_help_list_includes_globals_for_each_leaf() {
+fn full_help_list_hoists_inherited_globals_once() {
     let help = help_for::<CloudCli>(&["az", "tenant", "help", "list"]);
-    let sections = help.split("\n\ncloud-terrastodon ").collect::<Vec<_>>();
-    assert_eq!(sections.len(), 2, "{help}");
-    for section in sections {
-        assert_globals_once(section);
-        assert_eq!(section.matches("--[no-]quiet").count(), 1, "{section}");
-        assert!(!section.contains("WORKSPACE"), "{section}");
-        assert!(!section.contains("SUBSCRIPTION"), "{section}");
+    // The compact recursive catalogue is intentionally different from
+    // individual leaf --help: shared visible options occur exactly once.
+    assert!(help.contains("GLOBAL OPTIONS:"), "{help}");
+    for spelling in [
+        "--auth-source ",
+        "--[no-]debug",
+        "--log-filter,",
+        "--log-level ",
+        "--log-file-filter ",
+        "--log-file ",
+        "--[no-]help",
+        "--[no-]html-help",
+        "--[no-]version",
+        "--completions ",
+        "--export-jsonschemas ",
+        "--[no-]quiet",
+    ] {
+        assert_eq!(
+            help.matches(spelling).count(),
+            1,
+            "expected {spelling} once: {help}"
+        );
     }
+    assert!(
+        help.contains("--auth-source <SOURCE>") && help.contains("[default: auto]"),
+        "{help}"
+    );
+    assert!(help.contains("--log-file <FILE|DIR>"), "{help}");
+    assert!(
+        help.contains("cloud-terrastodon azure tenant login"),
+        "{help}"
+    );
+    assert!(
+        help.contains("cloud-terrastodon azure tenant logout"),
+        "{help}"
+    );
+    assert_eq!(help.matches("<TENANT>").count(), 1, "{help}");
+    assert!(!help.contains("WORKSPACE"), "{help}");
+    assert!(!help.contains("SUBSCRIPTION"), "{help}");
     let short = help_for::<CloudCli>(&["az", "tenant", "help", "list", "--short"]);
     assert_eq!(
         short,
