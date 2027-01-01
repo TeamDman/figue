@@ -1,6 +1,6 @@
 /// A named field, enum variant, tuple element, or container component in a
 /// [`DescribedShapeType`](crate::DescribedShapeType).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, facet::Facet)]
 pub struct DescribedShapeMember {
     /// Member name: serialized field name, variant name (or `Variant.field`),
     /// tuple index, or container role (`item`, `key`, `value`, `Some`, `Ok`, `Err`).

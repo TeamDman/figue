@@ -184,6 +184,7 @@ mod arbitrary_value_comparison;
 
 pub(crate) mod builder;
 pub(crate) mod color;
+mod command_registry;
 pub mod completions;
 pub(crate) mod config_format;
 pub(crate) mod config_value;
@@ -196,10 +197,12 @@ pub(crate) mod env_subst;
 pub(crate) mod error;
 pub(crate) mod extract;
 pub(crate) mod help;
+mod inspection;
 pub(crate) mod json_schema;
 pub(crate) mod layers;
 pub(crate) mod merge;
 pub(crate) mod missing;
+mod output;
 pub(crate) mod path;
 pub(crate) mod provenance;
 pub(crate) mod reflection;
@@ -225,6 +228,9 @@ pub use arbitrary_checks::{
     assert_to_args_consistency, assert_to_args_roundtrip,
 };
 pub use builder::{BuilderError, Config, builder};
+pub use command_registry::{
+    CommandFamily, CommandRegistry, CommandRegistryError, RegisteredInvocation, SelectedFamily,
+};
 pub use config_format::{ConfigFormat, ConfigFormatError, JsonFormat, JsoncFormat};
 pub use config_value::ConfigValue;
 pub use config_value_parser::{ConfigValueDeserializeError, from_config_value};
@@ -232,12 +238,21 @@ pub use driver::{Driver, DriverError, DriverOutcome, DriverOutput, DriverReport}
 pub use error::{ArgsErrorKind, ArgsErrorWithInput};
 pub use extract::{ExtractError, ExtractMissingField};
 pub use help::{
-    HelpConfig, generate_help, generate_help_for_shape, generate_html_help,
+    HelpConfig, describe_cli_help, generate_help, generate_help_for_shape, generate_html_help,
     generate_html_help_for_shape, open_html_help_file, write_html_help_to_temp_file,
+};
+pub use inspection::{
+    CliBuildMetadata, CliHelpArgument, CliHelpCommand, CliHelpConfigRoot, CliHelpMode,
+    CliHelpOutput, CliShapeListEntry, CliShapeListOutput, CliShapeShowOutput, CliVersionOutput,
+    CliWorktreeState, Inspection, InspectionOutput, ParseOutcome,
 };
 pub use json_schema::{JsonSchemaError, JsonSchemaFile, generate_json_schemas, write_json_schemas};
 pub use layers::env::MockEnv;
 pub use layers::file::FormatRegistry;
+pub use output::{
+    OutputContext, OutputFormatError, OutputFormatInfo, OutputFormatRegistry, OutputReceipt,
+    OutputShape,
+};
 pub use provenance::{ConfigFile, Provenance};
 pub use schema::Schema;
 pub use shape::{

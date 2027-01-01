@@ -468,7 +468,10 @@ impl<'a> ParseContext<'a> {
             self.parse_shape_flag(arg, inline_value);
         } else if let Some(negated_name) = flag_name.strip_prefix("no-") {
             if let Some((_effective_name, arg_schema)) = level.args().get(negated_name)
-                && matches!(arg_schema.named_value_mode(), Some(NamedValueMode::BoolFlag))
+                && matches!(
+                    arg_schema.named_value_mode(),
+                    Some(NamedValueMode::BoolFlag)
+                )
             {
                 let prov = Provenance::cli(arg, "false".to_string());
                 self.insert_value_path_to(
@@ -510,10 +513,8 @@ impl<'a> ParseContext<'a> {
         } else {
             // Collect all available flag names for suggestion
             let all_flags = self.visible_long_flag_names(level);
-            let suggestion = crate::suggest::suggest_flag(
-                flag_name,
-                all_flags.iter().map(|flag| flag.as_str()),
-            );
+            let suggestion =
+                crate::suggest::suggest_flag(flag_name, all_flags.iter().map(|flag| flag.as_str()));
             self.emit_error(format!("unknown flag: --{}{}", flag_name, suggestion));
             self.index += 1;
         }
@@ -733,7 +734,9 @@ impl<'a> ParseContext<'a> {
                 let prov_arg = format!("-{}", ch);
                 if is_last {
                     let flag_span = self.current_span();
-                    if self.index + 1 < self.args.len() && !self.args[self.index + 1].starts_with('-') {
+                    if self.index + 1 < self.args.len()
+                        && !self.args[self.index + 1].starts_with('-')
+                    {
                         self.index += 1;
                         let value_span = self.current_span();
                         let value_str = self.args[self.index];
@@ -924,7 +927,13 @@ impl<'a> ParseContext<'a> {
                 self.index += 1;
             }
             NamedValueMode::OptionalValue => {
-                self.parse_optional_flag_value(arg, target, insertion_path, is_multiple, inline_value);
+                self.parse_optional_flag_value(
+                    arg,
+                    target,
+                    insertion_path,
+                    is_multiple,
+                    inline_value,
+                );
             }
             NamedValueMode::RequiredValue => {
                 let flag_span = self.current_span();
@@ -1232,7 +1241,62 @@ impl<'a> ParseContext<'a> {
             return true;
         }
 
-        self.try_parse_help_pseudo_subcommand(level)
+        // An actual subcommand or alias has already won above. Do not
+        // steal a positional operand named "version", or pseudo commands
+        // after the shell end-of-options separator.
+        if !self.positional_only
+            && self.parent_stack.is_empty()
+            && arg == "version"
+            && !level
+                .args()
+                .iter()
+                .any(|(_, arg)| arg.kind().is_positional())
+            && let Some(path) = self.schema.special().version.clone()
+        {
+            self.parse_flag_value_simple(
+                arg,
+                InsertTarget::Current,
+                &path,
+                NamedValueMode::BoolFlag,
+                false,
+                None,
+                None,
+            );
+            return true;
+        }
+        !self.positional_only && self.try_parse_help_pseudo_subcommand(level)
+    }
+
+    /// Synthetic shapes share the application's global named options.
+    /// The shape-specific depth/help options are handled before this helper.
+    fn try_parse_shape_global_flag(&mut self, arg: &str) -> bool {
+        let root = self.schema.args();
+        if let Some(name) = arg.strip_prefix("--") {
+            let base = name.split('=').next().unwrap_or(name);
+            if root.args().get(base).is_some()
+                || base
+                    .strip_prefix("no-")
+                    .is_some_and(|name| root.args().get(name).is_some())
+            {
+                self.parse_long_flag(arg, root);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn parse_shape_help_tail(&mut self) {
+        while self.index < self.args.len() {
+            let arg = self.args[self.index];
+            if arg == "--" {
+                self.index = self.args.len();
+                return;
+            }
+            if !self.try_parse_shape_global_flag(arg) {
+                // Keep legacy shape help's tolerance of incomplete arguments.
+                self.index += 1;
+            }
+        }
     }
 
     /// Parse the opt-in top-level `shape` command (`shape list`, `shape show <NAME>`).
@@ -1248,7 +1312,8 @@ impl<'a> ParseContext<'a> {
         match sub {
             "--help" | "-h" => {
                 self.shape_command = Some(BuiltinShapeCommand::Help { subcommand: None });
-                self.index = self.args.len();
+                self.index += 1;
+                self.parse_shape_help_tail();
             }
             "help" => {
                 let target = self.args.get(self.index + 1).copied();
@@ -1258,7 +1323,8 @@ impl<'a> ParseContext<'a> {
                     _ => None,
                 };
                 self.shape_command = Some(BuiltinShapeCommand::Help { subcommand });
-                self.index = self.args.len();
+                self.index += if subcommand.is_some() { 2 } else { 1 };
+                self.parse_shape_help_tail();
             }
             "list" => {
                 self.index += 1;
@@ -1276,8 +1342,12 @@ impl<'a> ParseContext<'a> {
                         self.shape_command = Some(BuiltinShapeCommand::Help {
                             subcommand: Some("list"),
                         });
-                        self.index = self.args.len();
+                        self.index += 1;
+                        self.parse_shape_help_tail();
                         return;
+                    }
+                    if !positional_only && self.try_parse_shape_global_flag(arg) {
+                        continue;
                     }
                     if !positional_only && arg.starts_with('-') && arg.len() > 1 {
                         self.emit_error(format!("unknown flag: {arg}"));
@@ -1313,7 +1383,8 @@ impl<'a> ParseContext<'a> {
                         self.shape_command = Some(BuiltinShapeCommand::Help {
                             subcommand: Some("show"),
                         });
-                        self.index = self.args.len();
+                        self.index += 1;
+                        self.parse_shape_help_tail();
                         return;
                     }
                     if !positional_only
@@ -1323,6 +1394,9 @@ impl<'a> ParseContext<'a> {
                             || arg.starts_with("-d="))
                     {
                         self.parse_builtin_shape_depth(arg, &mut depth);
+                        continue;
+                    }
+                    if !positional_only && self.try_parse_shape_global_flag(arg) {
                         continue;
                     }
                     if !positional_only && arg.starts_with('-') && arg.len() > 1 {
@@ -1433,7 +1507,11 @@ impl<'a> ParseContext<'a> {
             return false;
         }
 
-        if level.subcommands().values().any(|sub| sub.cli_name() == "help") {
+        if level
+            .subcommands()
+            .values()
+            .any(|sub| sub.cli_name() == "help")
+        {
             return false;
         }
 
@@ -1723,7 +1801,12 @@ impl<'a> ParseContext<'a> {
 
             let value_span = self.current_span();
             let value = self.parse_value_string(arg, arg, value_span);
-            self.insert_value_path_to(InsertTarget::Current, schema.insertion_path(), value, schema.multiple());
+            self.insert_value_path_to(
+                InsertTarget::Current,
+                schema.insertion_path(),
+                value,
+                schema.multiple(),
+            );
             self.index += 1;
             return true;
         }
@@ -1829,11 +1912,17 @@ impl<'a> ParseContext<'a> {
                 .or_insert_with(|| ConfigValue::Object(Sourced::new(IndexMap::default())));
             match entry {
                 ConfigValue::Object(sourced) => {
-                    return Self::insert_value_at_path(&mut sourced.value, tail, value, is_multiple);
+                    return Self::insert_value_at_path(
+                        &mut sourced.value,
+                        tail,
+                        value,
+                        is_multiple,
+                    );
                 }
                 existing => {
                     let mut nested = IndexMap::default();
-                    let duplicate = Self::insert_value_at_path(&mut nested, tail, value, is_multiple);
+                    let duplicate =
+                        Self::insert_value_at_path(&mut nested, tail, value, is_multiple);
                     *existing = ConfigValue::Object(Sourced::new(nested));
                     return duplicate;
                 }
@@ -3924,10 +4013,7 @@ mod tests {
 
     #[test]
     fn test_alias_unknown_flag_suggestion_uses_aliases() {
-        assert_diagnostic_contains::<AliasedLongFlags>(
-            &["--colur"],
-            "Did you mean '--colour'?",
-        );
+        assert_diagnostic_contains::<AliasedLongFlags>(&["--colur"], "Did you mean '--colour'?");
     }
 
     #[test]
@@ -3938,5 +4024,3 @@ mod tests {
         );
     }
 }
-
-

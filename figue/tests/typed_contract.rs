@@ -1,0 +1,528 @@
+use facet::Facet;
+use figue::{
+    CliHelpMode, CommandRegistry, Config, ConfigFormat, ConfigFormatError, ConfigValue, Driver,
+    FigueBuiltins, Inspection, InspectionOutput, OutputContext, OutputFormatInfo,
+    OutputFormatRegistry, OutputReceipt, OutputShape, ParseOutcome, builder,
+};
+
+#[derive(Debug, Facet)]
+struct Host {
+    #[facet(flatten)]
+    builtins: FigueBuiltins,
+    /// Result presentation.
+    #[facet(figue::named, default)]
+    output_format: Option<String>,
+    /// Globally enable verbose output.
+    #[facet(figue::named, figue::alias = "loud", default)]
+    verbose: bool,
+    #[facet(figue::subcommand)]
+    command: Option<HostCommand>,
+}
+
+#[derive(Debug, Facet)]
+#[repr(u8)]
+enum HostCommand {
+    Status,
+    Echo(Echo),
+}
+
+#[derive(Debug, Facet)]
+struct Echo {
+    #[facet(figue::positional)]
+    value: String,
+    /// Shadows the root spelling but not its alias.
+    #[facet(figue::named, default)]
+    verbose: String,
+}
+
+#[derive(Debug, Facet)]
+struct Source {
+    #[facet(figue::subcommand)]
+    command: SourceCommand,
+}
+
+#[derive(Debug, Facet)]
+#[repr(u8)]
+enum SourceCommand {
+    Add(Add),
+}
+
+#[derive(Debug, Facet)]
+struct Add {
+    #[facet(figue::subcommand)]
+    source: SourceType,
+}
+
+#[derive(Debug, Facet)]
+#[repr(u8)]
+enum SourceType {
+    /// Register a bare Git archive.
+    Git {
+        #[facet(figue::named)]
+        git_dir: String,
+    },
+    /// Register a filesystem root.
+    Filesystem {
+        #[facet(figue::named)]
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Facet, PartialEq, Eq)]
+struct Sample {
+    label: String,
+    femtoseconds: i128,
+}
+
+fn formats() -> OutputFormatRegistry {
+    let mut formats = OutputFormatRegistry::new();
+    formats
+        .register(
+            OutputFormatInfo {
+                id: "report-csv".into(),
+                description: "Example CSV".into(),
+                media_type: "text/csv".into(),
+            },
+            |peek, _| {
+                let value = peek
+                    .get::<Sample>()
+                    .map_err(|error| figue::OutputFormatError::new(error.to_string()))?;
+                Ok(format!(
+                    "label,femtoseconds\n{},{}",
+                    value.label, value.femtoseconds
+                ))
+            },
+        )
+        .unwrap();
+    formats
+}
+
+fn host(args: &[&str]) -> Config<Host> {
+    let mut config = builder::<Host>()
+        .unwrap()
+        .cli(|cli| cli.args(args.iter().copied()).strict())
+        .help(|help| help.program_name("teamy-test").version("0.1.0"))
+        .version_metadata(figue::CliBuildMetadata {
+            semver: Some("0.1.0".into()),
+            worktree_state: Some(figue::CliWorktreeState::Clean),
+            ..Default::default()
+        })
+        .shape(|shape| {
+            shape
+                .shapes([Sample::SHAPE])
+                .resolver(|_| Some(Sample::SHAPE))
+        })
+        .build();
+    formats().bind(&mut config.schema).unwrap();
+    config
+}
+
+fn families() -> CommandRegistry {
+    let mut registry = CommandRegistry::new();
+    registry.register::<Source>("source", &["src"]).unwrap();
+    registry
+}
+
+fn inspect(args: &[&str]) -> Inspection {
+    match families().run_inspected(host(args)).unwrap().unwrap() {
+        ParseOutcome::Inspect(result) => result,
+        ParseOutcome::Invoke(_) => panic!("expected inspection"),
+    }
+}
+
+#[test]
+fn registered_family_can_be_inspected_without_operand_and_decoded_by_alias() {
+    let result = inspect(&["src", "add", "git", "--help", "--output-format", "json"]);
+    assert_eq!(result.requested_format.as_deref(), Some("json"));
+    let actual = result.render(&formats(), OutputContext::default()).unwrap();
+    let help: figue::CliHelpOutput = facet_json::from_str(&actual).unwrap();
+    assert_eq!(help.target, ["source", "add", "git"]);
+    assert_eq!(help.mode, CliHelpMode::Command);
+    assert!(help.commands[0].arguments.iter().any(|arg| arg.required && arg.spellings.iter().any(|spelling| spelling == "--git-dir")));
+    assert!(
+        help.commands[0]
+            .arguments
+            .iter()
+            .any(|arg| arg.enum_values.contains(&"report-csv".to_owned()))
+    );
+    let ParseOutcome::Invoke(output) = families()
+        .run_inspected(host(&[
+            "src",
+            "add",
+            "git",
+            "--git-dir",
+            "G:/example.git",
+            "--verbose",
+        ]))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected invocation");
+    };
+    assert!(output.value.host.verbose);
+    assert!(output.value.host.command.is_none());
+    let family = output.value.family.unwrap();
+    assert_eq!(family.name(), "source");
+    let Some(Source {
+        command:
+            SourceCommand::Add(Add {
+                source: SourceType::Git { git_dir },
+            }),
+    }) = family.downcast_ref::<Source>()
+    else {
+        panic!("incorrect family payload");
+    };
+    assert_eq!(git_dir, "G:/example.git");
+}
+
+#[test]
+fn partial_help_does_not_steal_values_or_end_of_options_and_bad_paths_fail() {
+    assert!(
+        families()
+            .run_inspected(host(&["source", "nonsense", "--help"]))
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        families()
+            .run_inspected(host(&["source", "add", "git", "--path", "G:/other"]))
+            .unwrap()
+            .is_err()
+    );
+    let ParseOutcome::Invoke(output) = families()
+        .run_inspected(host(&["source", "add", "git", "--git-dir", "--help"]))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("--help was a value");
+    };
+    let family = output.value.family.unwrap();
+    let Some(Source {
+        command:
+            SourceCommand::Add(Add {
+                source: SourceType::Git { git_dir },
+            }),
+    }) = family.downcast_ref::<Source>()
+    else {
+        panic!("incorrect family payload");
+    };
+    assert_eq!(git_dir, "--help");
+    let ParseOutcome::Invoke(output) = families()
+        .run_inspected(host(&["echo", "--", "--help"]))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("--help after -- was not a value");
+    };
+    assert!(
+        matches!(output.value.host.command, Some(HostCommand::Echo(Echo { value, .. })) if value == "--help")
+    );
+}
+
+#[test]
+fn registry_rejects_collisions_transactionally() {
+    let mut registry = families();
+    assert!(registry.register::<Source>("other", &["source"]).is_err());
+    registry.register::<Source>("zzz", &["status"]).unwrap();
+    let mut config = host(&["status"]);
+    assert!(registry.mount(&mut config.schema).is_err());
+    assert!(config.schema.args().find_subcommand("source").is_none());
+    let output = Driver::new(config).run().into_result().unwrap();
+    assert!(matches!(output.value.command, Some(HostCommand::Status)));
+}
+
+#[test]
+fn compact_help_hoists_only_the_same_visible_spelling_set_and_keeps_short_paths() {
+    let result = inspect(&["help", "list"]);
+    let InspectionOutput::Help(help) = result.output else {
+        panic!("expected help");
+    };
+    let global = &help.global_args;
+    assert!(global.iter().any(|row| {
+        row.spellings
+            .iter()
+            .any(|spelling| spelling == "--output-format")
+    }));
+    assert!(!global.iter().any(|row| {
+        row.spellings
+            .iter()
+            .any(|spelling| spelling.contains("verbose"))
+    }));
+    let echo = help
+        .commands
+        .iter()
+        .find(|row| row.path == ["echo"])
+        .unwrap();
+    assert!(
+        echo.arguments
+            .iter()
+            .any(|row| row.spellings.iter().any(|spelling| spelling == "--verbose"))
+    );
+    assert!(echo.arguments.iter().any(|row| {
+        row.spellings
+            .iter()
+            .any(|spelling| spelling == "--[no-]loud")
+    }));
+    let text = help.render(false);
+    assert_eq!(text.matches("--output-format").count(), 1);
+    assert!(help.render(true).contains("\u{1b}["));
+    let result = inspect(&["help", "list", "--short", "--output-format", "text"]);
+    let actual = result.render(&formats(), OutputContext::default()).unwrap();
+    assert_eq!(
+        actual.lines().collect::<Vec<_>>(),
+        [
+            "teamy-test",
+            "teamy-test status",
+            "teamy-test echo",
+            "teamy-test source add git",
+            "teamy-test source add filesystem",
+        ]
+    );
+}
+
+#[test]
+fn version_alias_and_shape_receipts_are_typed_and_honor_format() {
+    for args in [
+        &["--version", "--output-format", "json-short"][..],
+        &["version", "--output-format", "json-short"],
+    ] {
+        let result = inspect(args);
+        let actual = result.render(&formats(), OutputContext::default()).unwrap();
+        let value: figue::CliVersionOutput = facet_json::from_str(&actual).unwrap();
+        assert_eq!(value.version, "0.1.0");
+        assert!(value.executable_path.is_some());
+        assert_eq!(
+            value.build_metadata.unwrap().semver.as_deref(),
+            Some("0.1.0")
+        );
+    }
+    let result = inspect(&["shape", "list", "Sample", "--output-format", "json-short"]);
+    let output = result.render(&formats(), OutputContext::default()).unwrap();
+    let list: figue::CliShapeListOutput = facet_json::from_str(&output).unwrap();
+    assert_eq!(list.entries.len(), 1);
+    assert_eq!(list.entries[0].shape, OutputShape::of::<Sample>());
+    let result = inspect(&[
+        "shape",
+        "show",
+        "Sample",
+        "--depth",
+        "1",
+        "--output-format",
+        "json-short",
+    ]);
+    let output = result.render(&formats(), OutputContext::default()).unwrap();
+    let show: figue::CliShapeShowOutput = facet_json::from_str(&output).unwrap();
+    assert_eq!(show.depth, 1);
+    assert_eq!(show.shape.unwrap(), OutputShape::of::<Sample>());
+    assert!(
+        show.types[0]
+            .members
+            .iter()
+            .any(|member| member.name == "femtoseconds")
+    );
+}
+
+#[test]
+fn version_alias_never_overrides_real_command_or_positional() {
+    #[derive(Debug, Facet)]
+    struct WithCommand {
+        #[facet(flatten)]
+        builtins: FigueBuiltins,
+        #[facet(figue::subcommand)]
+        command: VersionCommand,
+    }
+    #[derive(Debug, Facet)]
+    #[repr(u8)]
+    enum VersionCommand {
+        #[facet(figue::alias = "version")]
+        Real,
+    }
+    let config = builder::<WithCommand>()
+        .unwrap()
+        .cli(|cli| cli.args(["version"]))
+        .build();
+    let ParseOutcome::Invoke(output) = Driver::new(config).run_inspected().unwrap() else {
+        panic!("real version alias lost");
+    };
+    assert!(matches!(output.value.command, VersionCommand::Real));
+    #[derive(Debug, Facet)]
+    struct Positional {
+        #[facet(flatten)]
+        builtins: FigueBuiltins,
+        #[facet(figue::positional)]
+        input: String,
+    }
+    let config = builder::<Positional>()
+        .unwrap()
+        .cli(|cli| cli.args(["version"]))
+        .build();
+    let ParseOutcome::Invoke(output) = Driver::new(config).run_inspected().unwrap() else {
+        panic!("positional lost");
+    };
+    assert_eq!(output.value.input, "version");
+}
+
+#[test]
+fn output_registry_preserves_exact_i128_and_unboxed_preexisting_shape() {
+    let registry = formats();
+    let sample = Sample {
+        label: "Québec \u{1b} [literal]".into(),
+        femtoseconds: i128::MAX,
+    };
+    let plain = registry
+        .render("auto", &sample, OutputContext::default(), None)
+        .unwrap();
+    assert_eq!(facet_json::from_str::<Sample>(&plain).unwrap(), sample);
+    assert!(!plain.contains("\u{1b}"));
+    for id in ["json-boxed", "json-boxed-short"] {
+        let actual = registry
+            .render(id, &sample, OutputContext::default(), None)
+            .unwrap();
+        let value: OutputReceipt<Sample> = facet_json::from_str(&actual).unwrap();
+        assert_eq!(value.value, sample);
+        assert_eq!(value.shape, OutputShape::of::<Sample>());
+        assert!(actual.contains(&i128::MAX.to_string()));
+        let id = value.shape.taxon_schema_id.unwrap();
+        assert_eq!(id.len(), 16);
+        assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
+    }
+    let explicit = registry
+        .render(
+            "ansi",
+            &sample,
+            OutputContext::default(),
+            Some(&|_, color| {
+                assert!(color);
+                "\u{1b}[32mexplicit\u{1b}[0m".to_owned()
+            }),
+        )
+        .unwrap();
+    assert!(explicit.starts_with("\u{1b}[32m"));
+    let safe = registry
+        .render("ansi", &sample, OutputContext::default(), None)
+        .unwrap();
+    assert!(!safe.contains("Québec \u{1b} [literal]"));
+    assert!(
+        registry
+            .render("does-not-exist", &sample, OutputContext::default(), None)
+            .is_err()
+    );
+    assert!(
+        registry
+            .render("report-csv", &sample, OutputContext::default(), None)
+            .unwrap()
+            .ends_with(&i128::MAX.to_string())
+    );
+    assert!(
+        registry
+            .render("facet-boxed-short", &sample, OutputContext::default(), None)
+            .unwrap()
+            .contains("OutputReceipt")
+    );
+    let lines = Sample {
+        label: "a\n  b \"quotation\"".into(),
+        femtoseconds: 2,
+    };
+    assert!(
+        registry
+            .render("facet-short", &lines, OutputContext::default(), None)
+            .unwrap()
+            .contains(&lines.label)
+    );
+}
+
+#[test]
+fn format_registry_is_the_source_of_completion_candidates() {
+    assert!(
+        Driver::new(host(&["status", "--output-format", "unknown"]))
+            .run_inspected()
+            .is_err()
+    );
+    assert!(
+        Driver::new(host(&["--help", "--output-format", "unknown"]))
+            .run_inspected()
+            .is_err()
+    );
+
+    let mut registry = formats();
+    assert!(
+        registry
+            .register(
+                OutputFormatInfo {
+                    id: "ansi".into(),
+                    description: String::new(),
+                    media_type: String::new()
+                },
+                |_, _| Ok(String::new())
+            )
+            .is_err()
+    );
+    assert!(
+        registry
+            .register(
+                OutputFormatInfo {
+                    id: "Bad Name".into(),
+                    description: String::new(),
+                    media_type: String::new()
+                },
+                |_, _| Ok(String::new())
+            )
+            .is_err()
+    );
+    for shell in ["pwsh", "bash", "zsh", "fish"] {
+        let mut config = host(&["--completions", shell]);
+        families().mount(&mut config.schema).unwrap();
+        let error = Driver::new(config).run().unwrap_err();
+        let figue::DriverError::Completions { script } = error else {
+            panic!("expected completions");
+        };
+        assert!(
+            script.contains("report-csv")
+                && script.contains("json-boxed")
+                && script.contains("source"),
+            "missing runtime choices for {shell}"
+        );
+    }
+}
+
+#[test]
+fn pure_inspections_never_open_config_format_or_decode_required_arguments() {
+    #[derive(Facet)]
+    struct Settings {
+        required: String,
+    }
+    #[derive(Facet)]
+    struct WithFile {
+        #[facet(figue::config)]
+        settings: Settings,
+        #[facet(figue::named)]
+        required_operand: String,
+        #[facet(flatten)]
+        builtins: FigueBuiltins,
+    }
+    struct PanicFormat;
+    impl ConfigFormat for PanicFormat {
+        fn extensions(&self) -> &[&str] {
+            &["panicfmt"]
+        }
+        fn parse(&self, _: &str) -> Result<ConfigValue, ConfigFormatError> {
+            panic!("inspection read config file");
+        }
+    }
+    let file = tempfile::Builder::new()
+        .suffix(".panicfmt")
+        .tempfile()
+        .unwrap();
+    let path = file.path().to_str().unwrap();
+    for flag in ["--help", "--version"] {
+        let config = builder::<WithFile>()
+            .unwrap()
+            .cli(|cli| cli.args(["--settings", path, flag]))
+            .file(|file| file.format(PanicFormat))
+            .build();
+        assert!(matches!(
+            Driver::new(config).run_inspected().unwrap(),
+            ParseOutcome::Inspect(_)
+        ));
+    }
+}

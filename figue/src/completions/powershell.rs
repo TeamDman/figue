@@ -116,7 +116,11 @@ fn choices(arg: &ArgSchema) -> String {
         return "@('true', 'false')".into();
     }
     if let ValueSchema::Leaf(leaf) = value {
-        return array(enum_value_names(leaf.shape));
+        let names = enum_value_names(leaf.shape);
+        if names.is_empty() {
+            return array(value.enum_variants().unwrap_or_default());
+        }
+        return array(names);
     }
     "@()".into()
 }

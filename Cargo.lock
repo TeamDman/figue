@@ -1814,6 +1814,7 @@ dependencies = [
  "strip-ansi-escapes",
  "strsim",
  "supports-color 3.0.2",
+ "taxon",
  "teamy-facet",
  "teamy-facet-core",
  "teamy-facet-default",

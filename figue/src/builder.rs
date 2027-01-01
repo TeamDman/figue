@@ -126,6 +126,7 @@ where
         env_config: None,
         file_config: None,
         shape_config: None,
+        version_metadata: None,
     })
 }
 
@@ -179,6 +180,7 @@ pub struct ConfigBuilder<T> {
     file_config: Option<FileConfig>,
     /// Opt-in `--shape` output-shape inspection settings, if provided.
     shape_config: Option<ShapeConfig>,
+    version_metadata: Option<crate::CliBuildMetadata>,
 }
 
 /// Fully built configuration (schema + sources) for the driver.
@@ -195,6 +197,8 @@ pub struct Config<T> {
     pub file_config: Option<FileConfig>,
     /// Opt-in `--shape` output-shape inspection settings, if provided.
     pub shape_config: Option<ShapeConfig>,
+    /// Optional typed build metadata for version inspections.
+    pub version_metadata: Option<crate::CliBuildMetadata>,
     /// Type marker.
     _phantom: PhantomData<T>,
 }
@@ -457,8 +461,15 @@ impl<T> ConfigBuilder<T> {
             env_config: self.env_config,
             file_config: self.file_config,
             shape_config: self.shape_config,
+            version_metadata: self.version_metadata,
             _phantom: PhantomData,
         }
+    }
+
+    /// Supply typed build provenance without parsing the legacy version display.
+    pub fn version_metadata(mut self, metadata: crate::CliBuildMetadata) -> Self {
+        self.version_metadata = Some(metadata);
+        self
     }
 
     /// Generate one JSON Schema document per config root.

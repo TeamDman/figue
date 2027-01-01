@@ -53,6 +53,10 @@ use crate::shape::{
 };
 use crate::span::Span;
 use crate::span_registry::assign_virtual_spans;
+use crate::{
+    CliHelpMode, CliShapeListEntry, CliShapeListOutput, CliShapeShowOutput, CliVersionOutput,
+    Inspection, InspectionOutput, OutputShape, ParseOutcome,
+};
 use facet_core::Facet;
 
 /// Diagnostics for a single layer.
@@ -142,6 +146,7 @@ pub struct ConfigLayers {
 pub struct Driver<T> {
     config: Config<T>,
     core: DriverCore,
+    typed_inspection: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -163,6 +168,7 @@ impl<T: Facet<'static>> Driver<T> {
         Self {
             config,
             core: DriverCore::new(),
+            typed_inspection: false,
             _phantom: PhantomData,
         }
     }
@@ -182,6 +188,21 @@ impl<T: Facet<'static>> Driver<T> {
     /// - Use `.into_result()` if you need manual control
     pub fn run(self) -> DriverOutcome<T> {
         self.run_with(from_config_value::<T>)
+    }
+
+    /// Parse a command or return a typed, side-effect-free built-in inspection.
+    /// Legacy completions, HTML help and schema export retain DriverError exits.
+    pub fn run_inspected(self) -> Result<ParseOutcome<T>, DriverError> {
+        self.run_inspected_with(from_config_value::<T>)
+    }
+
+    /// Typed inspection variant of run_with for independently mounted commands.
+    pub fn run_inspected_with<U>(
+        mut self,
+        decode: impl FnOnce(&ConfigValue) -> Result<U, crate::ConfigValueDeserializeError>,
+    ) -> Result<ParseOutcome<U>, DriverError> {
+        self.typed_inspection = true;
+        self.run_with(decode).into_parse_outcome()
     }
 
     /// Parse the configured schema, then decode its merged, validated value.
@@ -251,31 +272,51 @@ impl<T: Facet<'static>> Driver<T> {
             all_diagnostics.extend(layers.cli.diagnostics.iter().cloned());
         }
 
-        // 1c. File layer (uses config file path from CLI if provided)
-        // If CLI provided a config file path, update the file config to use it
-        if !layers.cli.config_file_paths.is_empty() {
-            // Get mutable access to file_config, creating a default if none exists
-            let file_config = self.config.file_config.get_or_insert_with(Default::default);
-            file_config.explicit_paths_by_root = layers.cli.config_file_paths.clone();
-        }
-
-        if let Some(ref file_config) = self.config.file_config {
-            let result = parse_file(&self.config.schema, file_config);
-            layers.file = result.output;
-            file_resolution = Some(result.resolution);
-            all_diagnostics.extend(layers.file.diagnostics.iter().cloned());
-        }
-
-        // 1d. Environment layer
-        if let Some(ref env_config) = self.config.env_config {
-            layers.env = parse_env(&self.config.schema, env_config, env_config.source());
-            all_diagnostics.extend(layers.env.diagnostics.iter().cloned());
-        }
-
-        // Phase 1.5: Check special fields (help/version/completions)
-        // These short-circuit before merge/deserialization
+        // Phase 1.5: Built-in inspections exit before reading config sources,
+        // merging layers, or decoding required operands.
         if let Some(cli_value) = &layers.cli.value {
             let special = self.config.schema.special();
+            let requested_format = self
+                .config
+                .schema
+                .args()
+                .args()
+                .get("output-format")
+                .and_then(|(_, arg)| cli_value.get_by_path(&arg.insertion_path().to_vec()))
+                .and_then(extract_inspection_format);
+            // Runtime choices are registered against a String field, so they
+            // are validated here rather than after executing the application.
+            // Unlike unrelated work operands, a requested invalid output format
+            // cannot produce a successful inspection.
+            if let Some(format) = &requested_format
+                && let Some(choices) = self.config.schema.registered_output_format_choices()
+                && !choices.iter().any(|choice| choice == format)
+            {
+                all_diagnostics.push(Diagnostic {
+                    message: format!(
+                        "unknown output format {format:?}; expected one of {}",
+                        choices.join(", ")
+                    ),
+                    label: None,
+                    path: None,
+                    span: None,
+                    severity: Severity::Error,
+                });
+                return DriverOutcome::err(DriverError::Failed {
+                    report: Box::new(DriverReport {
+                        diagnostics: all_diagnostics,
+                        layers,
+                        file_resolution,
+                        overrides: Vec::new(),
+                        cli_args_source: cli_args_display.to_string(),
+                        source_name: "<cli>".into(),
+                    }),
+                });
+            }
+            let make_inspection = |output| Inspection {
+                output,
+                requested_format: requested_format.clone(),
+            };
 
             // Check for --help
             // Invalid work arguments do not block help, but an invalid command
@@ -319,7 +360,17 @@ impl<T: Facet<'static>> Driver<T> {
                     return DriverOutcome::err(DriverError::Help {
                         text,
                         suggestion: None,
-                    });
+                    })
+                    .with_inspection(self.typed_inspection.then(|| {
+                        make_inspection(InspectionOutput::Help(
+                            crate::help::describe_builtin_shape_help(
+                                &self.config.schema,
+                                &help_config,
+                                shape_config,
+                                target,
+                            ),
+                        ))
+                    }));
                 }
 
                 // Extract subcommand path for subcommand-aware help
@@ -354,7 +405,24 @@ impl<T: Facet<'static>> Driver<T> {
                 return DriverOutcome::err(DriverError::Help {
                     text,
                     suggestion: None,
-                });
+                })
+                .with_inspection(self.typed_inspection.then(|| {
+                    let mut help_config = help_config.clone();
+                    help_config.root_shape.get_or_insert(T::SHAPE);
+                    let mode = match layers.cli.help_list_mode {
+                        Some(HelpListMode::Short) => CliHelpMode::Short,
+                        Some(HelpListMode::Full) => CliHelpMode::List,
+                        None => CliHelpMode::Command,
+                    };
+                    make_inspection(InspectionOutput::Help(crate::help::describe_cli_help(
+                        &self.config.schema,
+                        &subcommand_path,
+                        &help_config,
+                        mode,
+                        &config_file_extensions,
+                        shape_config,
+                    )))
+                }));
             }
 
             // Check for --html-help
@@ -432,7 +500,17 @@ impl<T: Facet<'static>> Driver<T> {
                     return DriverOutcome::err(DriverError::Help {
                         text,
                         suggestion: None,
-                    });
+                    })
+                    .with_inspection(self.typed_inspection.then(|| {
+                        make_inspection(InspectionOutput::Help(
+                            crate::help::describe_builtin_shape_help(
+                                &self.config.schema,
+                                &help_config,
+                                shape_config,
+                                subcommand,
+                            ),
+                        ))
+                    }));
                 }
 
                 let has_cli_errors = all_diagnostics
@@ -456,7 +534,41 @@ impl<T: Facet<'static>> Driver<T> {
                                 filter.as_deref(),
                                 should_use_color(),
                             );
-                            return DriverOutcome::err(DriverError::Shape { text });
+                            return DriverOutcome::err(DriverError::Shape { text })
+                                .with_inspection(self.typed_inspection.then(|| {
+                                    let filter_lower =
+                                        filter.as_ref().map(|filter| filter.to_ascii_lowercase());
+                                    let entries = entries
+                                        .iter()
+                                        .filter(|entry| {
+                                            filter_lower.as_ref().is_none_or(|needle| {
+                                                entry.name.to_ascii_lowercase().contains(needle)
+                                                    || entry.qualified_name.as_ref().is_some_and(
+                                                        |q| q.to_ascii_lowercase().contains(needle),
+                                                    )
+                                                    || entry.summary.as_ref().is_some_and(|doc| {
+                                                        doc.to_ascii_lowercase().contains(needle)
+                                                    })
+                                            })
+                                        })
+                                        .map(|entry| CliShapeListEntry {
+                                            name: entry.name.clone(),
+                                            shape: OutputShape::from_shape(entry.shape),
+                                            kind: crate::describe_shape(entry.shape, 0)[0]
+                                                .kind
+                                                .label()
+                                                .into_owned(),
+                                            summary: entry.summary.clone(),
+                                        })
+                                        .collect();
+                                    make_inspection(InspectionOutput::ShapeList(
+                                        CliShapeListOutput {
+                                            program_name: program_name.clone(),
+                                            filter: filter.clone(),
+                                            entries,
+                                        },
+                                    ))
+                                }));
                         }
                         BuiltinShapeCommand::Show {
                             name,
@@ -466,7 +578,21 @@ impl<T: Facet<'static>> Driver<T> {
                             Ok(entry) => {
                                 let effective_depth = depth.unwrap_or(shape_config.default_depth);
                                 let text = shape_config.format(entry.shape, effective_depth);
-                                return DriverOutcome::err(DriverError::Shape { text });
+                                return DriverOutcome::err(DriverError::Shape { text })
+                                    .with_inspection(self.typed_inspection.then(|| {
+                                        make_inspection(InspectionOutput::ShapeShow(
+                                            CliShapeShowOutput {
+                                                target: name.clone(),
+                                                shape: Some(OutputShape::from_shape(entry.shape)),
+                                                depth: effective_depth,
+                                                types: crate::describe_shape(
+                                                    entry.shape,
+                                                    effective_depth,
+                                                ),
+                                                child_commands: Vec::new(),
+                                            },
+                                        ))
+                                    }));
                             }
                             Err(message) => {
                                 all_diagnostics.push(Diagnostic {
@@ -543,7 +669,24 @@ impl<T: Facet<'static>> Driver<T> {
                         should_use_color(),
                     ),
                 };
-                return DriverOutcome::err(DriverError::Shape { text });
+                return DriverOutcome::err(DriverError::Shape { text }).with_inspection(
+                    self.typed_inspection.then(|| {
+                        let output = shape_config.resolve(active_shape);
+                        make_inspection(InspectionOutput::ShapeShow(CliShapeShowOutput {
+                            target: command_cli_path.join(" "),
+                            shape: output.map(OutputShape::from_shape),
+                            depth,
+                            types: output
+                                .map(|shape| crate::describe_shape(shape, depth))
+                                .unwrap_or_default(),
+                            child_commands: current_args
+                                .subcommands()
+                                .values()
+                                .map(|sub| sub.cli_name().to_owned())
+                                .collect(),
+                        }))
+                    }),
+                );
             }
 
             // Check for --version
@@ -565,7 +708,18 @@ impl<T: Facet<'static>> Driver<T> {
                     .or_else(|| std::env::args().next())
                     .unwrap_or_else(|| "program".to_string());
                 let text = format!("{} {}", program_name, version);
-                return DriverOutcome::err(DriverError::Version { text });
+                return DriverOutcome::err(DriverError::Version { text }).with_inspection(
+                    self.typed_inspection.then(|| {
+                        make_inspection(InspectionOutput::Version(CliVersionOutput {
+                            program_name,
+                            version,
+                            executable_path: std::env::current_exe()
+                                .ok()
+                                .map(|path| path.to_string_lossy().into_owned()),
+                            build_metadata: self.config.version_metadata.clone(),
+                        }))
+                    }),
+                );
             }
 
             // Check for --export-jsonschemas <dir>
@@ -657,6 +811,27 @@ impl<T: Facet<'static>> Driver<T> {
                     }
                 }
             }
+        }
+
+        // 1c. File layer (uses config file path from CLI if provided)
+        // If CLI provided a config file path, update the file config to use it
+        if !layers.cli.config_file_paths.is_empty() {
+            // Get mutable access to file_config, creating a default if none exists
+            let file_config = self.config.file_config.get_or_insert_with(Default::default);
+            file_config.explicit_paths_by_root = layers.cli.config_file_paths.clone();
+        }
+
+        if let Some(ref file_config) = self.config.file_config {
+            let result = parse_file(&self.config.schema, file_config);
+            layers.file = result.output;
+            file_resolution = Some(result.resolution);
+            all_diagnostics.extend(layers.file.diagnostics.iter().cloned());
+        }
+
+        // 1d. Environment layer
+        if let Some(ref env_config) = self.config.env_config {
+            layers.env = parse_env(&self.config.schema, env_config, env_config.source());
+            all_diagnostics.extend(layers.env.diagnostics.iter().cloned());
         }
 
         // Check for errors before proceeding.
@@ -1242,7 +1417,7 @@ fn get_source_for_provenance(
 /// assert_eq!(output.value.file.as_deref(), Some("input.txt"));
 /// ```
 #[must_use = "this `DriverOutcome` may contain a help/version request that should be handled"]
-pub struct DriverOutcome<T>(Result<DriverOutput<T>, DriverError>);
+pub struct DriverOutcome<T>(Result<DriverOutput<T>, DriverError>, Option<Inspection>);
 
 impl<T: std::fmt::Debug> std::fmt::Debug for DriverOutcome<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1259,19 +1434,31 @@ impl<T: std::fmt::Debug> std::fmt::Debug for DriverOutcome<T> {
 impl<T> DriverOutcome<T> {
     /// Create a successful outcome.
     pub fn ok(output: DriverOutput<T>) -> Self {
-        Self(Ok(output))
+        Self(Ok(output), None)
     }
 
     /// Create an error outcome.
     pub fn err(error: DriverError) -> Self {
-        Self(Err(error))
+        Self(Err(error), None)
     }
 
     /// Transform a successfully parsed value while retaining its report and
     /// extraction metadata. Errors and successful early exits pass through
     /// unchanged without calling the mapper.
     pub fn map<U>(self, mapper: impl FnOnce(T) -> U) -> DriverOutcome<U> {
-        DriverOutcome(self.0.map(|output| output.map(mapper)))
+        DriverOutcome(self.0.map(|output| output.map(mapper)), self.1)
+    }
+
+    fn with_inspection(mut self, inspection: Option<Inspection>) -> Self {
+        self.1 = inspection;
+        self
+    }
+
+    fn into_parse_outcome(self) -> Result<ParseOutcome<T>, DriverError> {
+        match self.1 {
+            Some(inspection) => Ok(ParseOutcome::Inspect(inspection)),
+            None => self.0.map(ParseOutcome::Invoke),
+        }
     }
 
     /// Convert to a standard `Result` for manual handling.
@@ -1761,6 +1948,16 @@ fn extract_shell_from_value(value: &ConfigValue) -> Option<Shell> {
         ConfigValue::String(s) => Shell::from_name(&s.value),
         ConfigValue::Enum(e) => Shell::from_name(&e.value.variant),
         _ => None,
+    }
+}
+
+fn extract_inspection_format(value: &ConfigValue) -> Option<String> {
+    match value {
+        ConfigValue::ExplicitSome(value) => extract_inspection_format(&value.value),
+        ConfigValue::Enum(value) if value.value.fields.is_empty() => {
+            Some(value.value.variant.clone())
+        }
+        _ => extract_string_from_value(value),
     }
 }
 

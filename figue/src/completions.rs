@@ -115,21 +115,22 @@ pub(crate) fn generate_completions_for_schema_with_shape(
             config.is_command_enabled() && schema.args().find_subcommand("shape").is_none()
         })
         .map(|config| builtin_shape_subcommand(config.default_depth));
+    let completion_schema = schema.with_version_completion();
     match shell {
         Shell::Bash => generate_bash(
-            schema.args(),
+            completion_schema.args(),
             program_name,
             include_shape_flag,
             builtin_shape_sub.as_ref(),
         ),
         Shell::Zsh => generate_zsh(
-            schema.args(),
+            completion_schema.args(),
             program_name,
             include_shape_flag,
             builtin_shape_sub.as_ref(),
         ),
         Shell::Fish => generate_fish(
-            schema.args(),
+            completion_schema.args(),
             program_name,
             include_shape_flag,
             builtin_shape_sub.as_ref(),
@@ -142,7 +143,7 @@ pub(crate) fn generate_completions_for_schema_with_shape(
                 _ => Vec::new(),
             };
             powershell::generate(
-                schema,
+                &completion_schema,
                 program_name,
                 invoked_as,
                 include_shape_flag,
@@ -266,10 +267,17 @@ fn generate_bash_function(
             if let Some(short) = flag.short {
                 cases.push(format!("-{short}"));
             }
-            out.push_str(&format!(
-                "        {})\n            # Value expected, provide default file completion\n            return\n            ;;\n",
-                cases.join("|")
-            ));
+            if let Some(choices) = format_choices(flag) {
+                out.push_str(&format!(
+                    "        {})\n            COMPREPLY=( $(compgen -W '{}' -- \"$cur\") )\n            return\n            ;;\n",
+                    cases.join("|"), choices.join(" ")
+                ));
+            } else {
+                out.push_str(&format!(
+                    "        {})\n            # Value expected, provide default file completion\n            return\n            ;;\n",
+                    cases.join("|")
+                ));
+            }
         }
         out.push_str("    esac\n");
     }
@@ -457,11 +465,13 @@ fn generate_zsh_function(
         let desc = flag.doc.as_deref().unwrap_or("");
         let escaped_desc = escape_zsh_description(desc);
 
-        let value_spec = match flag.value_mode {
+        let choices = format_choices(flag);
+        let choice_spec = choices.map(|choices| format!(":value:({})", choices.join(" ")));
+        let value_spec = choice_spec.as_deref().unwrap_or(match flag.value_mode {
             NamedValueMode::RequiredValue => ":value:_default",
             NamedValueMode::OptionalValue => "::value:_default",
             NamedValueMode::BoolFlag | NamedValueMode::CountedFlag => "",
-        };
+        });
 
         let long_names: Vec<&str> = std::iter::once(flag.long.as_str())
             .chain(flag.aliases.iter().map(|alias| alias.as_str()))
@@ -484,9 +494,7 @@ fn generate_zsh_function(
                     "        {exclusion_group}-{short}'[{escaped_desc}]{value_spec}'\n",
                 ));
             } else {
-                out.push_str(&format!(
-                    "        '-{short}[{escaped_desc}]{value_spec}'\n",
-                ));
+                out.push_str(&format!("        '-{short}[{escaped_desc}]{value_spec}'\n",));
             }
         }
 
@@ -511,10 +519,7 @@ fn generate_zsh_function(
             let desc = cmd.doc.as_deref().unwrap_or("");
             let escaped_desc = escape_zsh_description(desc);
             for name in cmd.all_names() {
-                out.push_str(&format!(
-                    "        '{name}:{escaped_desc}'\n",
-                    name = name
-                ));
+                out.push_str(&format!("        '{name}:{escaped_desc}'\n", name = name));
             }
         }
         out.push_str("    )\n\n");
@@ -675,8 +680,14 @@ fn generate_fish_level(
         }
 
         // If flag takes a value, require an argument
-        if matches!(flag.value_mode, NamedValueMode::RequiredValue | NamedValueMode::OptionalValue) {
+        if matches!(
+            flag.value_mode,
+            NamedValueMode::RequiredValue | NamedValueMode::OptionalValue
+        ) {
             out.push_str(" -r");
+        }
+        if let Some(choices) = format_choices(flag) {
+            out.push_str(&format!(" -f -a '{}'", choices.join(" ")));
         }
 
         if !desc.is_empty() {
@@ -811,6 +822,24 @@ fn collect_flags(args: &ArgLevelSchema, include_shape: bool) -> Vec<FlagInfo<'_>
     }
 
     flags
+}
+
+fn format_choices<'a>(flag: &FlagInfo<'a>) -> Option<&'a [String]> {
+    if flag.long != "output-format" && !flag.aliases.iter().any(|name| name == "output-format") {
+        return None;
+    }
+    flag.arg?
+        .cli_value_schema()
+        .enum_variants()
+        .filter(|choices| {
+            !choices.is_empty()
+                && choices.iter().all(|choice| {
+                    !choice.is_empty()
+                        && choice.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        })
+                })
+        })
 }
 
 /// Convert an ArgSchema to FlagInfo.
@@ -1228,14 +1257,20 @@ mod tests {
     fn test_aliases_appear_in_bash_completions() {
         let schema = Schema::from_shape(ArgsWithAlias::SHAPE).unwrap();
         let completions = generate_completions_for_schema(&schema, Shell::Bash, "myapp");
-        assert!(completions.contains("--colour"), "expected alias in bash completions: {completions}");
+        assert!(
+            completions.contains("--colour"),
+            "expected alias in bash completions: {completions}"
+        );
     }
 
     #[test]
     fn test_aliases_appear_in_fish_completions() {
         let schema = Schema::from_shape(ArgsWithAlias::SHAPE).unwrap();
         let completions = generate_completions_for_schema(&schema, Shell::Fish, "myapp");
-        assert!(completions.contains(" -l colour"), "expected alias in fish completions: {completions}");
+        assert!(
+            completions.contains(" -l colour"),
+            "expected alias in fish completions: {completions}"
+        );
     }
 
     #[test]
@@ -1263,13 +1298,13 @@ mod tests {
         let schema = Schema::from_shape(ArgsWithAliasedSubcommand::SHAPE).unwrap();
         let bash = generate_completions_for_schema(&schema, Shell::Bash, "myapp");
         let fish = generate_completions_for_schema(&schema, Shell::Fish, "myapp");
-        assert!(bash.contains("profiles"), "expected subcommand alias in bash completions: {bash}");
-        assert!(fish.contains("profiles"), "expected subcommand alias in fish completions: {fish}");
+        assert!(
+            bash.contains("profiles"),
+            "expected subcommand alias in bash completions: {bash}"
+        );
+        assert!(
+            fish.contains("profiles"),
+            "expected subcommand alias in fish completions: {fish}"
+        );
     }
 }
-
-
-
-
-
-

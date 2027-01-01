@@ -19,6 +19,37 @@ Breaking changes for fork consumers still require an appropriate fork release.
 
 ## Changes in this checkout
 
+- CommandRegistry composes independent typed command-only families into an
+  optional host subcommand field. A transactional mount checks all conflicts
+  before modifying the schema. Dispatch and effects remain app-owned.
+- Driver::run_inspected and run_inspected_with return a typed invocation or a
+  semantic Inspection (CliHelpOutput, CliVersionOutput, CliShapeListOutput,
+  CliShapeShowOutput). These inspections do not read config sources or require
+  valid work operands. Legacy Driver::run remains available. Bare version is an
+  alias where there is no competing command/alias or positional operand.
+- help list is a compact catalogue: named options are hoisted only when the
+  same declaration has the same effective spellings at every listed invocation.
+  help list --short keeps established plain paths in legacy output.
+- OutputFormatRegistry is independent of the command registry. Bind its IDs to
+  a declared top-level String/Option<String> --output-format argument with
+  formats.bind(&mut config.schema). Help and shell completions share choices;
+  explicit invalid IDs are rejected before invocation.
+- Shared formats: auto, text, ansi, json, json-short, json-boxed,
+  json-boxed-short, facet, facet-short, facet-boxed, facet-boxed-short. Auto
+  selects terminal text or unboxed pretty JSON for pipes. ANSI explicitly
+  enables styling. Boxed JSON directly serializes typed shape identity and value
+  without dynamic JSON conversion. Taxon IDs resolve the full projected graph
+  and are absent for graphs with a dynamic fallback. Applications may register
+  additional renderers and supply canonical type names; the type-erased Peek
+  adapter works without downcasting. No writer, terminal or process ownership is
+  assumed. The Facet compact format is reflection display, preserving literal
+  whitespace; JSON remains the lossless transport.
+- ConfigBuilder::version_metadata supplies optional typed semver, Git URL,
+  revision, branch, checkout state, and build timestamp. Legacy version display
+  remains intact; no metadata is guessed from text.
+- See [the executable example](figue/examples/typed_contract.rs) and
+  [contract integration tests](figue/tests/typed_contract.rs).
+
 - `Shell::PowerShell` generates a native completer through `--completions
   powershell` or `--completions pwsh`. See the [PowerShell setup
   instructions](figue/README.md#powershell-completions). Enum help and

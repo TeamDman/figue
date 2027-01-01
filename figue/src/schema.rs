@@ -472,6 +472,93 @@ pub trait SchemaVisitor {
 }
 
 impl Schema {
+    /// Project the built-in version alias into the *completion* schema only.
+    /// The parser recognizes it at a schema command boundary instead of
+    /// introducing a variant into the consumer's actual typed enum.
+    pub(crate) fn with_version_completion(&self) -> Self {
+        let mut schema = self.clone();
+        if self.special.version.is_some()
+            && self.args.find_subcommand("version").is_none()
+            && !self
+                .args
+                .args()
+                .iter()
+                .any(|(_, arg)| arg.kind().is_positional())
+        {
+            #[derive(Facet)]
+            struct Version {}
+            let sub = Subcommand {
+                name: "version".into(),
+                effective_name: "version".into(),
+                aliases: Vec::new(),
+                docs: Docs {
+                    summary: Some("Show version information and exit.".into()),
+                    details: None,
+                },
+                short: None,
+                args: ArgLevelSchema::default(),
+                is_flattened_tuple: true,
+                shape: Version::SHAPE,
+                payload_shape: Version::SHAPE,
+            };
+            schema.args.subcommands.insert("version".into(), sub);
+        }
+        schema
+    }
+
+    pub(crate) fn from_builtin_subcommand(sub: &Subcommand) -> Self {
+        Self {
+            docs: sub.docs.clone(),
+            args: sub.args.clone(),
+            configs: Vec::new(),
+            special: SpecialFields::default(),
+        }
+    }
+
+    pub(crate) fn registered_output_format_choices(&self) -> Option<&[String]> {
+        let (_, arg) = self.args.args().get("output-format")?;
+        let ValueSchema::Leaf(leaf) = arg.cli_value_schema() else {
+            return None;
+        };
+        if leaf.shape.is_shape(<String as Facet<'static>>::SHAPE) {
+            return arg.cli_value_schema().enum_variants();
+        }
+        None
+    }
+
+    pub(crate) fn set_output_format_choices(
+        &mut self,
+        ids: Vec<String>,
+    ) -> Result<(), crate::OutputFormatError> {
+        let arg = self.args.args.values_mut().find(|arg| arg.matches_long_flag("output-format"))
+            .ok_or_else(|| crate::OutputFormatError::new("declare a top-level --output-format string argument before binding the registry"))?;
+        if arg.kind().is_positional() {
+            return Err(crate::OutputFormatError::new(
+                "--output-format must be a named string argument",
+            ));
+        }
+        let mut value = &mut arg.value;
+        if let ValueSchema::Option { value: inner, .. } = value {
+            value = inner.as_mut();
+        }
+        match value {
+            ValueSchema::Leaf(leaf)
+                if matches!(
+                    leaf.kind,
+                    LeafKind::Scalar(ScalarType::String) | LeafKind::Enum { .. }
+                ) && leaf.shape.is_shape(<String as Facet<'static>>::SHAPE) =>
+            {
+                leaf.kind = LeafKind::Enum { variants: ids };
+                Ok(())
+            }
+            _ => Err(crate::OutputFormatError::new(
+                "--output-format must use String or Option<String> for runtime registration",
+            )),
+        }
+    }
+}
+
+impl Schema {
     /// Visit all schema nodes in depth-first order.
     pub fn visit(&self, visitor: &mut impl SchemaVisitor) {
         let mut path: Path = Vec::new();
@@ -714,7 +801,9 @@ impl ArgSchema {
 
     /// Iterate over all accepted long-form CLI flag names for this argument.
     pub fn long_flag_names(&self) -> impl Iterator<Item = String> + '_ {
-        self.long_name().into_iter().chain(self.aliases.iter().cloned())
+        self.long_name()
+            .into_iter()
+            .chain(self.aliases.iter().cloned())
     }
 
     /// Check whether this argument accepts the given long-form CLI flag name.
@@ -983,7 +1072,6 @@ impl ConfigFieldSchema {
     pub fn default(&self) -> Option<&crate::config_value::ConfigValue> {
         self.default.as_ref()
     }
-
 }
 
 impl ConfigVecSchema {

@@ -6,7 +6,7 @@ use crate::schema::from_schema::docs_from_lines;
 use crate::shape::{DescribedShapeKind, DescribedShapeMember};
 
 /// Structured description of a Facet [`Shape`] produced by [`crate::describe_shape`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, facet::Facet)]
 pub struct DescribedShapeType {
     /// Concise display name with transparent pointer wrappers removed.
     pub type_name: String,

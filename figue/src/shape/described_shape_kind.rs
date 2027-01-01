@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 
 /// High-level structural kind of a [`DescribedShapeType`](crate::DescribedShapeType).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, facet::Facet)]
+#[repr(u8)]
 pub enum DescribedShapeKind {
     /// Named struct or tuple struct.
     Struct,

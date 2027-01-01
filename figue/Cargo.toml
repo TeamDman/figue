@@ -26,7 +26,8 @@ name = "figue"
 camino.workspace = true
 figue-attrs.workspace = true
 facet = { workspace = true, features = ["camino", "indexmap"] }
-facet-core.workspace = true
+facet-core = { workspace = true, features = ["taxon"] }
+taxon = "=0.2.0-rc.5"
 facet-format.workspace = true
 facet-json.workspace = true
 facet-reflect.workspace = true
