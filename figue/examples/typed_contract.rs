@@ -4,14 +4,14 @@ use figue::{
     CommandRegistry, FigueBuiltins, OutputContext, OutputFormatInfo, OutputFormatRegistry,
     ParseOutcome, builder,
 };
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 
 #[derive(Facet)]
 struct Cli {
     #[facet(flatten)]
     builtins: FigueBuiltins,
     /// Output format from the application registry.
-    #[facet(figue::named, default)]
+    #[facet(figue::named, figue::short = 'o', default)]
     output_format: Option<String>,
     #[facet(figue::subcommand)]
     command: Option<Command>,
@@ -74,7 +74,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = commands.run_inspected(config)?;
     match result {
         Ok(ParseOutcome::Inspect(inspection)) => {
-            println!("{}", inspection.render(&formats, context)?)
+            let mut stdout = std::io::stdout().lock();
+            inspection.write(&mut stdout, &formats, context)?;
+            writeln!(stdout)?;
         }
         Ok(ParseOutcome::Invoke(output)) => {
             let parsed = output.get();
@@ -90,15 +92,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 label,
                 femtoseconds: i128::MAX,
             };
-            println!(
-                "{}",
-                formats.render(
-                    parsed.host.output_format.as_deref().unwrap_or("auto"),
-                    &status,
-                    context,
-                    None
-                )?
-            );
+            let mut stdout = std::io::stdout().lock();
+            formats.write(
+                &mut stdout,
+                parsed.host.output_format.as_deref().unwrap_or("auto"),
+                &status,
+                context,
+                None,
+            )?;
+            writeln!(stdout)?;
         }
         Err(figue::DriverError::Completions { script }) => print!("{script}"),
         Err(error) => return Err(Box::new(error)),

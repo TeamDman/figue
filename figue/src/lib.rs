@@ -197,6 +197,7 @@ pub(crate) mod env_subst;
 pub(crate) mod error;
 pub(crate) mod extract;
 pub(crate) mod help;
+mod help_path_error;
 mod inspection;
 pub(crate) mod json_schema;
 pub(crate) mod layers;
@@ -241,6 +242,7 @@ pub use help::{
     HelpConfig, describe_cli_help, generate_help, generate_help_for_shape, generate_html_help,
     generate_html_help_for_shape, open_html_help_file, write_html_help_to_temp_file,
 };
+pub use help_path_error::HelpPathError;
 pub use inspection::{
     CliBuildMetadata, CliHelpArgument, CliHelpCommand, CliHelpConfigRoot, CliHelpMode,
     CliHelpOutput, CliShapeListEntry, CliShapeListOutput, CliShapeShowOutput, CliVersionOutput,
@@ -251,7 +253,7 @@ pub use layers::env::MockEnv;
 pub use layers::file::FormatRegistry;
 pub use output::{
     OutputContext, OutputFormatError, OutputFormatInfo, OutputFormatRegistry, OutputReceipt,
-    OutputShape,
+    OutputShape, OutputTextRenderer, ReflectedTextRenderer, ReflectedTextWriter,
 };
 pub use provenance::{ConfigFile, Provenance};
 pub use schema::Schema;

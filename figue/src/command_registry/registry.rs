@@ -1,62 +1,10 @@
-//! Runtime registration of independent, typed command families.
-//!
-//! The registry composes the parser schema; dispatch, effects, authorisation and
-//! asynchronous execution remain the host's responsibility.
+use super::{CommandFamily, CommandRegistryError, RegisteredInvocation, SelectedFamily};
 use crate::{
     Config, ConfigValue, ConfigValueDeserializeError, Driver, DriverOutcome, Schema,
     from_config_value,
 };
-use facet_core::{Facet, Shape};
-use facet_reflect::Peek;
-use std::{any::Any, collections::BTreeMap, fmt};
-
-/// A typed mount declaration. It contributes arguments, not an executor.
-pub struct CommandFamily {
-    name: String,
-    aliases: Vec<String>,
-    shape: &'static Shape,
-    decode: fn(&ConfigValue) -> Result<Box<dyn FamilyValue>, ConfigValueDeserializeError>,
-}
-
-trait FamilyValue: Send + Sync {
-    fn any(&self) -> &dyn Any;
-    fn peek(&self) -> Peek<'_, 'static>;
-}
-
-impl<T: Facet<'static> + Send + Sync + 'static> FamilyValue for T {
-    fn any(&self) -> &dyn Any {
-        self
-    }
-    fn peek(&self) -> Peek<'_, 'static> {
-        Peek::new(self)
-    }
-}
-
-impl CommandFamily {
-    /// Canonical command path segment.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    /// Alternate command spellings.
-    pub fn aliases(&self) -> &[String] {
-        &self.aliases
-    }
-    /// Static Facet argument shape used for schema mounting and decoding.
-    pub fn shape(&self) -> &'static Shape {
-        self.shape
-    }
-}
-
-/// A registry error (invalid/duplicate registration, or schema composition).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandRegistryError(String);
-impl fmt::Display for CommandRegistryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for CommandRegistryError {}
-
+use facet_core::Facet;
+use std::collections::BTreeMap;
 /// Independently registered command families, ordered by canonical spelling.
 #[derive(Default)]
 pub struct CommandRegistry {
@@ -197,40 +145,5 @@ impl CommandRegistry {
             host: from_config_value(value)?,
             family: None,
         })
-    }
-}
-
-/// Parsed host arguments and optional independently typed selected command.
-pub struct RegisteredInvocation<T> {
-    /// Host's own typed CLI and configuration fields.
-    pub host: T,
-    /// Registered command-family payload; absent for static host commands.
-    pub family: Option<SelectedFamily>,
-}
-
-/// Type-erased, typed family payload. Hosts can dispatch on a canonical name,
-/// downcast to the declared Rust type, or inspect it with Facet.
-pub struct SelectedFamily {
-    name: String,
-    shape: &'static Shape,
-    value: Box<dyn FamilyValue>,
-}
-
-impl SelectedFamily {
-    /// Canonical family name (regardless of the spelling used to invoke it).
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    /// The family argument shape.
-    pub fn shape(&self) -> &'static Shape {
-        self.shape
-    }
-    /// Borrow the argument value with Facet reflection.
-    pub fn peek(&self) -> Peek<'_, 'static> {
-        self.value.peek()
-    }
-    /// Recover the typed payload if the requested type is correct.
-    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
-        self.value.any().downcast_ref()
     }
 }

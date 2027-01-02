@@ -1,0 +1,31 @@
+//! Semantic, inspectable command outcomes independent of terminal presentation.
+mod cli_build_metadata;
+mod cli_help_argument;
+mod cli_help_command;
+mod cli_help_config_root;
+mod cli_help_mode;
+mod cli_help_output;
+mod cli_shape_list_entry;
+mod cli_shape_list_output;
+mod cli_shape_show_output;
+mod cli_version_output;
+mod cli_worktree_state;
+mod inspection_output;
+mod inspection_result;
+mod parse_outcome;
+mod presentation;
+
+pub use cli_build_metadata::CliBuildMetadata;
+pub use cli_help_argument::CliHelpArgument;
+pub use cli_help_command::CliHelpCommand;
+pub use cli_help_config_root::CliHelpConfigRoot;
+pub use cli_help_mode::CliHelpMode;
+pub use cli_help_output::CliHelpOutput;
+pub use cli_shape_list_entry::CliShapeListEntry;
+pub use cli_shape_list_output::CliShapeListOutput;
+pub use cli_shape_show_output::CliShapeShowOutput;
+pub use cli_version_output::CliVersionOutput;
+pub use cli_worktree_state::CliWorktreeState;
+pub use inspection_output::InspectionOutput;
+pub use inspection_result::Inspection;
+pub use parse_outcome::ParseOutcome;

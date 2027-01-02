@@ -536,6 +536,7 @@ fn test_nested_subcommand_reusing_command_field_name_shows_nested_help() {
 
     #[derive(Facet, Debug)]
     #[repr(u8)]
+    #[allow(dead_code)] // Invalid-command diagnostic fixture never executes the payload.
     enum Command {
         Query(QueryArgs),
         Serve,

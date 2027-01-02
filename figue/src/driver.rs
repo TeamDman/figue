@@ -284,24 +284,12 @@ impl<T: Facet<'static>> Driver<T> {
                 .get("output-format")
                 .and_then(|(_, arg)| cli_value.get_by_path(&arg.insertion_path().to_vec()))
                 .and_then(extract_inspection_format);
-            // Runtime choices are registered against a String field, so they
-            // are validated here rather than after executing the application.
-            // Unlike unrelated work operands, a requested invalid output format
-            // cannot produce a successful inspection.
-            if let Some(format) = &requested_format
-                && let Some(choices) = self.config.schema.registered_output_format_choices()
-                && !choices.iter().any(|choice| choice == format)
+            // Validate explicit CLI format before side-effect-free inspection.
+            // The effective merged value is validated again before invocation.
+            if let Some(diagnostic) =
+                invalid_registered_output_format(&self.config.schema, cli_value)
             {
-                all_diagnostics.push(Diagnostic {
-                    message: format!(
-                        "unknown output format {format:?}; expected one of {}",
-                        choices.join(", ")
-                    ),
-                    label: None,
-                    path: None,
-                    span: None,
-                    severity: Severity::Error,
-                });
+                all_diagnostics.push(diagnostic);
                 return DriverOutcome::err(DriverError::Failed {
                     report: Box::new(DriverReport {
                         diagnostics: all_diagnostics,
@@ -414,14 +402,17 @@ impl<T: Facet<'static>> Driver<T> {
                         Some(HelpListMode::Full) => CliHelpMode::List,
                         None => CliHelpMode::Command,
                     };
-                    make_inspection(InspectionOutput::Help(crate::help::describe_cli_help(
-                        &self.config.schema,
-                        &subcommand_path,
-                        &help_config,
-                        mode,
-                        &config_file_extensions,
-                        shape_config,
-                    )))
+                    make_inspection(InspectionOutput::Help(
+                        crate::help::describe_cli_help(
+                            &self.config.schema,
+                            &subcommand_path,
+                            &help_config,
+                            mode,
+                            &config_file_extensions,
+                            shape_config,
+                        )
+                        .expect("parser supplies a validated command path"),
+                    ))
                 }));
             }
 
@@ -949,6 +940,25 @@ impl<T: Facet<'static>> Driver<T> {
         let value_with_defaults = fill_defaults_from_schema(&merged_value, &self.config.schema);
         tracing::debug!(value_with_defaults = ?value_with_defaults, "driver: after fill_defaults_from_schema");
 
+        // A registered output-format may come from any layer, including
+        // defaults or a config field exposed via flatten. Validate the final
+        // value after precedence/defaults and env substitution, before decode.
+        if let Some(diagnostic) =
+            invalid_registered_output_format(&self.config.schema, &value_with_defaults)
+        {
+            all_diagnostics.push(diagnostic);
+            return DriverOutcome::err(DriverError::Failed {
+                report: Box::new(DriverReport {
+                    diagnostics: all_diagnostics,
+                    layers,
+                    file_resolution,
+                    overrides,
+                    cli_args_source: cli_args_display.to_owned(),
+                    source_name: "<cli>".into(),
+                }),
+            });
+        }
+
         // Check for missing required fields by walking the schema
         let mut missing_fields = Vec::new();
         collect_missing_fields(
@@ -1456,8 +1466,8 @@ impl<T> DriverOutcome<T> {
 
     fn into_parse_outcome(self) -> Result<ParseOutcome<T>, DriverError> {
         match self.1 {
-            Some(inspection) => Ok(ParseOutcome::Inspect(inspection)),
-            None => self.0.map(ParseOutcome::Invoke),
+            Some(inspection) => Ok(ParseOutcome::Inspect(Box::new(inspection))),
+            None => self.0.map(|output| ParseOutcome::Invoke(Box::new(output))),
         }
     }
 
@@ -1949,6 +1959,44 @@ fn extract_shell_from_value(value: &ConfigValue) -> Option<Shell> {
         ConfigValue::Enum(e) => Shell::from_name(&e.value.variant),
         _ => None,
     }
+}
+
+fn invalid_registered_output_format(
+    schema: &crate::Schema,
+    root: &ConfigValue,
+) -> Option<Diagnostic> {
+    let choices = schema.registered_output_format_choices()?;
+    let (_, argument) = schema.args().args().get("output-format")?;
+    let path = argument.insertion_path().to_vec();
+    let value = root.get_by_path(&path)?;
+    // Optional absence is legitimate. Non-string values in a bound registry
+    // field are not names, even if a consumer could coerce them to strings.
+    if matches!(value, ConfigValue::Null(_)) {
+        return None;
+    }
+    let format = extract_inspection_format(value);
+    if format.as_ref().is_some_and(|name| choices.contains(name)) {
+        return None;
+    }
+    let message = match format {
+        Some(format) => format!(
+            "unknown output format {format:?}; expected one of {}",
+            choices.join(", ")
+        ),
+        None => format!(
+            "output format must be a registered string name; expected one of {}",
+            choices.join(", ")
+        ),
+    };
+    Some(Diagnostic {
+        message,
+        label: None,
+        path: Some(path),
+        span: value
+            .span()
+            .map(|span| Span::new(span.offset as usize, span.len as usize)),
+        severity: Severity::Error,
+    })
 }
 
 fn extract_inspection_format(value: &ConfigValue) -> Option<String> {

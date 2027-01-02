@@ -705,6 +705,7 @@ struct ConflictingAliasAndCanonical {
 }
 
 #[derive(Facet)]
+#[allow(clippy::duplicated_attributes)] // Deliberate malformed schema fixture.
 struct DuplicateAliasOnField {
     #[facet(
         args::named,
@@ -724,6 +725,7 @@ struct ConflictingAliases {
 
 #[derive(Facet)]
 #[repr(u8)]
+#[allow(clippy::duplicated_attributes)] // Deliberate malformed schema fixture.
 enum SubcommandWithDuplicateAlias {
     #[facet(args::alias = "profiles", args::alias = "profiles")]
     Profile,

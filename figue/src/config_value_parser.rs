@@ -2541,7 +2541,7 @@ fn test_from_config_value_f32_literal_default() {
     #[derive(Debug, Facet, PartialEq)]
     #[facet(derive(Default))]
     struct Kweh {
-        #[facet(default = 0.0)]
+        #[facet(default = 0.0_f32)]
         chocobo: f32,
     }
 

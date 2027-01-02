@@ -10,7 +10,7 @@ struct Host {
     #[facet(flatten)]
     builtins: FigueBuiltins,
     /// Result presentation.
-    #[facet(figue::named, default)]
+    #[facet(figue::named, figue::short = 'o', default)]
     output_format: Option<String>,
     /// Globally enable verbose output.
     #[facet(figue::named, figue::alias = "loud", default)]
@@ -125,7 +125,7 @@ fn families() -> CommandRegistry {
 
 fn inspect(args: &[&str]) -> Inspection {
     match families().run_inspected(host(args)).unwrap().unwrap() {
-        ParseOutcome::Inspect(result) => result,
+        ParseOutcome::Inspect(result) => *result,
         ParseOutcome::Invoke(_) => panic!("expected inspection"),
     }
 }
@@ -173,6 +173,16 @@ fn registered_family_can_be_inspected_without_operand_and_decoded_by_alias() {
         panic!("incorrect family payload");
     };
     assert_eq!(git_dir, "G:/example.git");
+    let ParseOutcome::Invoke(output) = families()
+        .run_inspected(host(&["source", "add", "filesystem", "--path", "G:/files"]))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected invocation")
+    };
+    assert!(
+        matches!(output.value.family.unwrap().downcast_ref::<Source>(), Some(Source { command: SourceCommand::Add(Add { source: SourceType::Filesystem { path } }) }) if path == "G:/files")
+    );
 }
 
 #[test]
@@ -676,4 +686,273 @@ fn mft_style_flattened_globals_appear_once_and_short_paths_stay_stable() {
             "mft-fixture service stop",
         ]
     );
+}
+
+#[test]
+fn help_alias_short_format_and_rich_command_layout() {
+    #[derive(Facet)]
+    struct AliasHost {
+        #[facet(flatten)]
+        builtins: FigueBuiltins,
+        #[facet(
+            figue::named,
+            figue::alias = "output-format",
+            figue::short = 'o',
+            default
+        )]
+        render_as: Option<String>,
+    }
+    for prefix in [
+        &["shape", "list"][..],
+        &["shape", "show", "Sample"],
+        &["--help"],
+    ] {
+        for flag in ["--render-as", "--output-format", "-o"] {
+            let mut args = prefix.to_vec();
+            args.extend([flag, "json-short"]);
+            let mut config = builder::<AliasHost>()
+                .unwrap()
+                .cli(|c| c.args(args))
+                .shape(|s| s.shapes([Sample::SHAPE]).resolver(|_| Some(Sample::SHAPE)))
+                .build();
+            formats().bind(&mut config.schema).unwrap();
+            let ParseOutcome::Inspect(result) = Driver::new(config).run_inspected().unwrap() else {
+                panic!("inspection expected")
+            };
+            assert_eq!(result.requested_format.as_deref(), Some("json-short"));
+        }
+    }
+    let mut config = host(&[]);
+    families().mount(&mut config.schema).unwrap();
+    let help = figue::describe_cli_help(
+        &config.schema,
+        &["src".into(), "add".into(), "git".into()],
+        &figue::HelpConfig::default(),
+        CliHelpMode::Command,
+        &["json"],
+        None,
+    )
+    .unwrap();
+    assert_eq!(help.target, ["source", "add", "git"]);
+    assert!(
+        figue::describe_cli_help(
+            &config.schema,
+            &["src".into(), "missing".into()],
+            &figue::HelpConfig::default(),
+            CliHelpMode::Command,
+            &["json"],
+            None
+        )
+        .is_err()
+    );
+    let rendered = inspect(&["echo", "--help", "-o", "text"])
+        .render(&formats(), OutputContext::default())
+        .unwrap();
+    for expected in [
+        "USAGE:",
+        "OPTIONS:",
+        "ARGUMENTS:",
+        "--output-format <FORMAT>",
+        "report-csv",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing {expected}: {rendered}"
+        );
+    }
+    assert!(!rendered.contains("COMMANDS:"));
+    let rendered = inspect(&["source", "--help"])
+        .render(
+            &formats(),
+            OutputContext {
+                is_terminal: true,
+                color: false,
+            },
+        )
+        .unwrap();
+    assert!(rendered.contains("COMMANDS:"));
+}
+
+#[test]
+fn streaming_writer_preserves_io_error_and_typed_payload() {
+    use std::io::{self, Write};
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "closed downstream",
+            ))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("caller owns flush")
+        }
+    }
+    let mut registry = formats();
+    registry
+        .register_writer(
+            OutputFormatInfo {
+                id: "stream".into(),
+                description: "custom writer".into(),
+                media_type: "text/plain".into(),
+            },
+            |_, _, writer| {
+                writer.write_all(b"custom")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let sample = Sample {
+        label: "Québec 🐯".into(),
+        femtoseconds: i128::MAX,
+    };
+    for id in [
+        "json",
+        "json-short",
+        "json-boxed",
+        "json-boxed-short",
+        "stream",
+    ] {
+        let mut actual = Vec::new();
+        registry
+            .write(&mut actual, id, &sample, OutputContext::default(), None)
+            .unwrap();
+        assert_eq!(
+            actual,
+            registry
+                .render(id, &sample, OutputContext::default(), None)
+                .unwrap()
+                .as_bytes()
+        );
+        let error = registry
+            .write(&mut Broken, id, &sample, OutputContext::default(), None)
+            .unwrap_err();
+        assert!(
+            matches!(&error,figue::OutputFormatError::Io(e) if e.kind()==io::ErrorKind::BrokenPipe),
+            "{id}: {error}"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+    }
+    let inspection = inspect(&["--help", "-o", "json"]);
+    let mut actual = Vec::new();
+    inspection
+        .write(&mut actual, &registry, OutputContext::default())
+        .unwrap();
+    assert_eq!(
+        actual,
+        inspection
+            .render(&registry, OutputContext::default())
+            .unwrap()
+            .as_bytes()
+    );
+}
+
+#[test]
+fn styled_facets_redact_sensitive_fields_and_distinguish_syntax() {
+    #[derive(Facet)]
+    struct Private {
+        label: String,
+        #[facet(sensitive)]
+        secret: String,
+    }
+    let sample = Private {
+        label: "a  b".into(),
+        secret: "do-not-disclose-sentinel".into(),
+    };
+    let registry = formats();
+    for id in [
+        "text",
+        "ansi",
+        "facet",
+        "facet-short",
+        "facet-boxed",
+        "facet-boxed-short",
+    ] {
+        let output = registry
+            .render(id, &sample, OutputContext::default(), None)
+            .unwrap();
+        assert!(!output.contains(&sample.secret), "{id}");
+        assert!(output.contains("a  b"), "{id}");
+    }
+    let output = registry
+        .render("ansi", &sample, OutputContext::default(), None)
+        .unwrap();
+    let codes = output
+        .split('')
+        .skip(1)
+        .filter_map(|s| s.split_once('m').map(|(code, _)| code))
+        .collect::<std::collections::HashSet<_>>();
+    assert!(codes.len() > 2, "{output:?}");
+}
+
+#[test]
+fn registry_validates_resolved_config_env_and_defaults() {
+    #[derive(Facet, Debug)]
+    struct Settings {
+        #[facet(default = "invalid-default")]
+        output_format: String,
+    }
+    #[derive(Facet, Debug)]
+    struct Layered {
+        #[facet(figue::config, figue::env_prefix = "FMT")]
+        #[facet(flatten)]
+        settings: Settings,
+        #[facet(flatten)]
+        builtins: FigueBuiltins,
+    }
+    for (file, env, args, expected) in [
+        ("{}", None, &[][..], None),
+        (
+            r#"{"settings":{"output_format":"invalid-file"}}"#,
+            None,
+            &[][..],
+            None,
+        ),
+        (
+            r#"{"settings":{"output_format":"json"}}"#,
+            Some("invalid-env"),
+            &[][..],
+            None,
+        ),
+        (
+            r#"{"settings":{"output_format":"invalid-file"}}"#,
+            Some("invalid-env"),
+            &["--output-format", "json-short"][..],
+            Some("json-short"),
+        ),
+        (
+            r#"{"settings":{"output_format":"json"}}"#,
+            None,
+            &[][..],
+            Some("json"),
+        ),
+        (
+            r#"{"settings":{"output_format":"json"}}"#,
+            None,
+            &["--settings.output-format", "invalid-cli"][..],
+            None,
+        ),
+    ] {
+        let mut config = builder::<Layered>()
+            .unwrap()
+            .cli(|c| c.args(args.iter().copied()))
+            .file(|f| f.content(file, "config.json"))
+            .env(|e| {
+                e.source(figue::MockEnv::from_pairs(
+                    env.map(|v| ("FMT__OUTPUT_FORMAT", v)),
+                ))
+            })
+            .build();
+        formats().bind(&mut config.schema).unwrap();
+        let result = Driver::new(config).run().into_result();
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap().value.settings.output_format, expected);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("unknown output format"),
+                "{file}, {env:?}, {args:?}: {error}"
+            );
+        }
+    }
 }

@@ -708,6 +708,7 @@ pub(crate) fn generate_help_list_for_subcommand_with_config_formats_and_shape_co
             config_file_extensions,
             shape_config,
         )
+        .expect("resolved help path is valid")
         .render(crate::color::should_use_color()),
     }
 }
@@ -3217,6 +3218,452 @@ fn write_subcommand_help(out: &mut String, sub: &Subcommand, config: &HelpConfig
 #[path = "help_metadata_test_consumer.rs"]
 mod metadata_test_consumer;
 
+/// Describe the command catalogue from exactly the schema used by parsing.
+/// Paths may contain effective names, canonical names, or registered aliases.
+pub fn describe_cli_help(
+    schema: &Schema,
+    subcommand_path: &[String],
+    config: &HelpConfig,
+    mode: crate::CliHelpMode,
+    config_file_extensions: &[&str],
+    shape_config: Option<&ShapeConfig>,
+) -> Result<crate::CliHelpOutput, crate::HelpPathError> {
+    use crate::{CliHelpConfigRoot, CliHelpMode};
+    let program_name = config
+        .program_name
+        .clone()
+        .or_else(|| {
+            std::env::args()
+                .next()
+                .map(|path| normalize_program_name(&path))
+        })
+        .unwrap_or_else(|| "program".to_owned());
+    let mut args = schema.args();
+    let mut ancestors = Vec::new();
+    let mut effective = Vec::new();
+    let mut target = Vec::new();
+    let mut selected = None;
+    for segment in subcommand_path {
+        let Some(sub) = args
+            .subcommands()
+            .values()
+            .find(|s| s.effective_name() == segment)
+            .or_else(|| args.find_subcommand(segment))
+        else {
+            return Err(crate::HelpPathError {
+                segment: segment.clone(),
+                parent: target,
+            });
+        };
+        ancestors.push(args);
+        args = sub.args();
+        effective.push(sub.effective_name().to_owned());
+        target.push(sub.cli_name().to_owned());
+        selected = Some(sub);
+    }
+    let docs = selected
+        .map(|sub| sub.docs())
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| root_docs(schema, config));
+    let mut nodes = Vec::new();
+    if mode == CliHelpMode::Command {
+        nodes.push(HelpCatalogueNode {
+            args,
+            ancestors: ancestors.clone(),
+            path: target.clone(),
+            effective: effective.clone(),
+            selected,
+            include_args: true,
+        });
+        for sub in args.subcommands().values() {
+            let mut path = target.clone();
+            path.push(sub.cli_name().to_owned());
+            let mut sub_effective = effective.clone();
+            sub_effective.push(sub.effective_name().to_owned());
+            let mut parents = ancestors.clone();
+            parents.push(args);
+            nodes.push(HelpCatalogueNode {
+                args: sub.args(),
+                ancestors: parents,
+                path,
+                effective: sub_effective,
+                selected: Some(sub),
+                include_args: false,
+            });
+        }
+    } else {
+        collect_catalogue_nodes(&mut nodes, args, &ancestors, &target, &effective, selected);
+    }
+    let effective_flags: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            if node.include_args {
+                visible_named_args(node.args, &node.ancestors)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let global: Vec<&HelpArg<'_>> = if mode == CliHelpMode::List && effective_flags.len() > 1 {
+        effective_flags
+            .first()
+            .into_iter()
+            .flatten()
+            .filter(|candidate| {
+                effective_flags
+                    .iter()
+                    .all(|flags| flags.iter().any(|other| same_help_arg(candidate, other)))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut commands = nodes
+        .iter()
+        .zip(&effective_flags)
+        .map(|(node, flags)| {
+            let mut row = catalogue_row(node, schema, config);
+            if node.include_args {
+                row.arguments.extend(
+                    node.args
+                        .args()
+                        .iter()
+                        .filter(|(_, arg)| arg.kind().is_positional())
+                        .map(|(_, arg)| describe_help_arg(arg, None)),
+                );
+                row.arguments.extend(
+                    flags
+                        .iter()
+                        .filter(|arg| !global.iter().any(|other| same_help_arg(arg, other)))
+                        .map(|arg| describe_help_arg(arg.arg, Some(arg))),
+                );
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+
+    // The public command-mode catalogue includes opt-in synthetic shape and
+    // version commands if they do not collide with an application command.
+    // The short catalogue deliberately retains its established app-only list.
+    if mode == CliHelpMode::Command && target.is_empty() {
+        if let Some(shape_config) = shape_config.filter(|config| config.is_command_enabled())
+            && args.find_subcommand("shape").is_none()
+        {
+            let sub = builtin_shape_subcommand(shape_config.default_depth);
+            commands.push(catalogue_row(
+                &HelpCatalogueNode {
+                    args: sub.args(),
+                    ancestors: vec![args],
+                    path: vec!["shape".into()],
+                    effective: vec!["shape".into()],
+                    selected: Some(&sub),
+                    include_args: false,
+                },
+                schema,
+                config,
+            ));
+        }
+        if schema.special().version.is_some()
+            && args.find_subcommand("version").is_none()
+            && !args
+                .args()
+                .iter()
+                .any(|(_, arg)| arg.kind().is_positional())
+        {
+            commands.push(crate::CliHelpCommand {
+                path: vec!["version".into()],
+                aliases: Vec::new(),
+                invokable: true,
+                summary: Some("Show version information and exit.".into()),
+                details: None,
+                arguments: Vec::new(),
+                implementation_source: None,
+                implementation_url: None,
+            });
+        }
+    }
+
+    let config_roots = schema
+        .configs()
+        .iter()
+        .filter_map(|root| {
+            let flag = format!("--{}", root.field_name()?.to_kebab_case());
+            Some(CliHelpConfigRoot {
+                flag: flag.clone(),
+                summary: root.docs().summary().map(str::to_owned),
+                file_extensions: config_file_extensions
+                    .iter()
+                    .map(|ext| (*ext).to_owned())
+                    .collect(),
+                overrides: config_override_help_items(&flag, root)
+                    .into_iter()
+                    .map(|item| {
+                        let enum_values = match item.value.inner_if_option() {
+                            ConfigValueSchema::Enum(schema) => {
+                                schema.variants().keys().cloned().collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        crate::CliHelpArgument {
+                            spellings: vec![item.flag],
+                            value_type: item.value.type_identifier().into(),
+                            value_label: Some(
+                                item.value
+                                    .inner_if_option()
+                                    .type_identifier()
+                                    .to_uppercase(),
+                            ),
+                            optional_value: false,
+                            positional: false,
+                            required: false,
+                            multiple: false,
+                            default_value: None,
+                            enum_values,
+                            summary: item.help.map(str::to_owned),
+                            details: None,
+                        }
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+
+    // --shape is opt-in and not a normal ArgSchema. Include it once where it
+    // is actually supported and not shadowed by a host option.
+    let mut global_args = global
+        .iter()
+        .map(|flag| describe_help_arg(flag.arg, Some(flag)))
+        .collect::<Vec<_>>();
+    if mode != CliHelpMode::Short
+        && let Some(shape) = shape_config.filter(|config| config.is_flag_enabled())
+        && nodes
+            .iter()
+            .zip(&effective_flags)
+            .filter(|(node, _)| node.include_args)
+            .all(|(_, flags)| {
+                flags
+                    .iter()
+                    .all(|flag| flag.longs.iter().all(|name| name.name != "shape"))
+            })
+    {
+        global_args.push(crate::CliHelpArgument {
+            spellings: vec!["--shape".into()],
+            value_type: "usize".into(),
+            value_label: Some("DEPTH".into()),
+            optional_value: true,
+            positional: false,
+            required: false,
+            multiple: false,
+            default_value: Some(shape.default_depth.to_string()),
+            enum_values: Vec::new(),
+            summary: Some("Inspect the command output shape.".into()),
+            details: None,
+        });
+    }
+    Ok(crate::CliHelpOutput {
+        program_name,
+        version: config.version.clone(),
+        target,
+        mode,
+        description: docs
+            .summary()
+            .map(str::to_owned)
+            .or_else(|| config.description.clone()),
+        global_args,
+        commands,
+        config_roots,
+        width: config.width,
+    })
+}
+
+struct HelpCatalogueNode<'a> {
+    args: &'a ArgLevelSchema,
+    ancestors: Vec<&'a ArgLevelSchema>,
+    path: Vec<String>,
+    effective: Vec<String>,
+    selected: Option<&'a Subcommand>,
+    include_args: bool,
+}
+
+fn collect_catalogue_nodes<'a>(
+    nodes: &mut Vec<HelpCatalogueNode<'a>>,
+    args: &'a ArgLevelSchema,
+    ancestors: &[&'a ArgLevelSchema],
+    path: &[String],
+    effective: &[String],
+    selected: Option<&'a Subcommand>,
+) {
+    if !args.has_subcommands() || args.subcommand_optional() {
+        nodes.push(HelpCatalogueNode {
+            args,
+            ancestors: ancestors.to_vec(),
+            path: path.to_vec(),
+            effective: effective.to_vec(),
+            selected,
+            include_args: true,
+        });
+    }
+    for sub in args.subcommands().values() {
+        let mut parents = ancestors.to_vec();
+        parents.push(args);
+        let mut path = path.to_vec();
+        path.push(sub.cli_name().to_owned());
+        let mut effective = effective.to_vec();
+        effective.push(sub.effective_name().to_owned());
+        collect_catalogue_nodes(nodes, sub.args(), &parents, &path, &effective, Some(sub));
+    }
+}
+
+fn catalogue_row(
+    node: &HelpCatalogueNode<'_>,
+    schema: &Schema,
+    config: &HelpConfig,
+) -> crate::CliHelpCommand {
+    let docs = node
+        .selected
+        .map(|sub| Cow::Borrowed(sub.docs()))
+        .unwrap_or_else(|| root_docs(schema, config));
+    let source = if config.include_implementation_source_file {
+        node.selected
+            .and_then(|sub| sub.mounted_shape())
+            .and_then(|shape| shape.source_file)
+            .or_else(|| {
+                config.root_shape.and_then(|shape| {
+                    implementation_source_for_subcommand_path(shape, &node.effective)
+                })
+            })
+            .or_else(|| {
+                node.selected
+                    .and_then(|sub| sub.payload_shape().source_file)
+            })
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let implementation_url = source
+        .as_deref()
+        .and_then(|source| config.implementation_url.as_ref().map(|url| url(source)));
+    crate::CliHelpCommand {
+        path: node.path.clone(),
+        aliases: node
+            .selected
+            .map(|sub| sub.aliases().to_vec())
+            .unwrap_or_default(),
+        invokable: !node.args.has_subcommands() || node.args.subcommand_optional(),
+        summary: docs.summary().map(str::to_owned),
+        details: docs.details().map(str::to_owned),
+        arguments: Vec::new(),
+        implementation_source: source,
+        implementation_url,
+    }
+}
+
+fn same_help_arg(a: &HelpArg<'_>, b: &HelpArg<'_>) -> bool {
+    core::ptr::eq(a.arg, b.arg) && a.short == b.short && a.longs == b.longs
+}
+
+fn describe_help_arg(arg: &ArgSchema, names: Option<&HelpArg<'_>>) -> crate::CliHelpArgument {
+    let positional = arg.kind().is_positional();
+    let schema = arg.cli_value_schema();
+    let enum_values = schema
+        .enum_variants()
+        .map(<[String]>::to_vec)
+        .unwrap_or_default();
+    let value_label = if matches!(
+        arg.named_value_mode(),
+        Some(NamedValueMode::RequiredValue | NamedValueMode::OptionalValue)
+    ) {
+        Some(arg.label().map(str::to_uppercase).unwrap_or_else(|| {
+            if arg.matches_long_flag("output-format") {
+                "FORMAT".to_owned()
+            } else if enum_values.is_empty() {
+                schema.type_identifier().to_uppercase()
+            } else {
+                "VALUE".to_owned()
+            }
+        }))
+    } else {
+        None
+    };
+    let mut spellings = Vec::new();
+    if positional {
+        spellings.push(format!("<{}>", arg.name().to_uppercase()));
+    } else if let Some(names) = names {
+        if let Some(short) = names.short {
+            spellings.push(format!("-{short}"));
+        }
+        spellings.extend(
+            names
+                .longs
+                .iter()
+                .map(|long| format!("--{}", long.display(true))),
+        );
+    }
+    crate::CliHelpArgument {
+        spellings,
+        value_type: schema.type_identifier().to_owned(),
+        value_label,
+        optional_value: arg.named_value_mode() == Some(NamedValueMode::OptionalValue),
+        positional,
+        required: arg.required(),
+        multiple: arg.multiple() || arg.kind().is_counted(),
+        default_value: arg.default().map(config_value_summary),
+        enum_values,
+        summary: arg.docs().summary().map(str::to_owned),
+        details: arg.docs().details().map(str::to_owned),
+    }
+}
+
+/// Semantic help for the synthetic shape command, using its actual argument schema.
+pub(crate) fn describe_builtin_shape_help(
+    schema: &Schema,
+    config: &HelpConfig,
+    shape_config: &ShapeConfig,
+    subcommand: Option<&str>,
+) -> crate::CliHelpOutput {
+    let sub = builtin_shape_subcommand(shape_config.default_depth);
+    // Stand-alone view uses the same synthetic schema, including depth default.
+    let standalone = Schema::from_builtin_subcommand(&sub);
+    let path = subcommand
+        .and_then(|name| standalone.args().find_subcommand(name))
+        .map(|child| vec![child.effective_name().to_owned()])
+        .unwrap_or_default();
+    let mut result = describe_cli_help(
+        &standalone,
+        &path,
+        config,
+        crate::CliHelpMode::Command,
+        &[],
+        None,
+    )
+    .expect("synthetic shape help path is valid");
+    if let Some(current) = result.commands.first_mut() {
+        let root_flags =
+            if let Some(child) = subcommand.and_then(|name| sub.args().find_subcommand(name)) {
+                visible_named_args(child.args(), &[schema.args(), sub.args()])
+            } else {
+                visible_named_args(sub.args(), &[schema.args()])
+            };
+        let inherited = root_flags
+            .iter()
+            .filter(|flag| {
+                schema
+                    .args()
+                    .args()
+                    .iter()
+                    .any(|(_, arg)| core::ptr::eq(arg, flag.arg))
+            })
+            .map(|flag| describe_help_arg(flag.arg, Some(flag)))
+            .collect::<Vec<_>>();
+        current.arguments.extend(inherited);
+    }
+    result.target.insert(0, "shape".into());
+    for command in &mut result.commands {
+        command.path.insert(0, "shape".into());
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4243,430 +4690,4 @@ mod tests {
             "help should surface compatibility aliases: {help}"
         );
     }
-}
-
-/// Describe the command catalogue from exactly the schema used by parsing.
-/// Paths are effective names captured by the parser (not user aliases).
-pub fn describe_cli_help(
-    schema: &Schema,
-    subcommand_path: &[String],
-    config: &HelpConfig,
-    mode: crate::CliHelpMode,
-    config_file_extensions: &[&str],
-    shape_config: Option<&ShapeConfig>,
-) -> crate::CliHelpOutput {
-    use crate::{CliHelpConfigRoot, CliHelpMode};
-    let program_name = config
-        .program_name
-        .clone()
-        .or_else(|| {
-            std::env::args()
-                .next()
-                .map(|path| normalize_program_name(&path))
-        })
-        .unwrap_or_else(|| "program".to_owned());
-    let mut args = schema.args();
-    let mut ancestors = Vec::new();
-    let mut effective = Vec::new();
-    let mut target = Vec::new();
-    let mut selected = None;
-    for segment in subcommand_path {
-        let Some(sub) = args
-            .subcommands()
-            .values()
-            .find(|s| s.effective_name() == segment)
-        else {
-            return describe_cli_help(
-                schema,
-                &[],
-                config,
-                mode,
-                config_file_extensions,
-                shape_config,
-            );
-        };
-        ancestors.push(args);
-        args = sub.args();
-        effective.push(sub.effective_name().to_owned());
-        target.push(sub.cli_name().to_owned());
-        selected = Some(sub);
-    }
-    let docs = selected
-        .map(|sub| sub.docs())
-        .map(Cow::Borrowed)
-        .unwrap_or_else(|| root_docs(schema, config));
-    let mut nodes = Vec::new();
-    if mode == CliHelpMode::Command {
-        nodes.push(HelpCatalogueNode {
-            args,
-            ancestors: ancestors.clone(),
-            path: target.clone(),
-            effective: effective.clone(),
-            selected,
-            include_args: true,
-        });
-        for sub in args.subcommands().values() {
-            let mut path = target.clone();
-            path.push(sub.cli_name().to_owned());
-            let mut sub_effective = effective.clone();
-            sub_effective.push(sub.effective_name().to_owned());
-            let mut parents = ancestors.clone();
-            parents.push(args);
-            nodes.push(HelpCatalogueNode {
-                args: sub.args(),
-                ancestors: parents,
-                path,
-                effective: sub_effective,
-                selected: Some(sub),
-                include_args: false,
-            });
-        }
-    } else {
-        collect_catalogue_nodes(&mut nodes, args, &ancestors, &target, &effective, selected);
-    }
-    let effective_flags: Vec<_> = nodes
-        .iter()
-        .map(|node| {
-            if node.include_args {
-                visible_named_args(node.args, &node.ancestors)
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-    let global: Vec<&HelpArg<'_>> = if mode == CliHelpMode::List && effective_flags.len() > 1 {
-        effective_flags
-            .first()
-            .into_iter()
-            .flatten()
-            .filter(|candidate| {
-                effective_flags
-                    .iter()
-                    .all(|flags| flags.iter().any(|other| same_help_arg(candidate, other)))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut commands = nodes
-        .iter()
-        .zip(&effective_flags)
-        .map(|(node, flags)| {
-            let mut row = catalogue_row(node, schema, config);
-            if node.include_args {
-                row.arguments
-                    .extend(node.args.args().iter().filter_map(|(_, arg)| {
-                        arg.kind()
-                            .is_positional()
-                            .then(|| describe_help_arg(arg, None))
-                    }));
-                row.arguments.extend(
-                    flags
-                        .iter()
-                        .filter(|arg| !global.iter().any(|other| same_help_arg(arg, other)))
-                        .map(|arg| describe_help_arg(arg.arg, Some(arg))),
-                );
-            }
-            row
-        })
-        .collect::<Vec<_>>();
-
-    // The public command-mode catalogue includes opt-in synthetic shape and
-    // version commands if they do not collide with an application command.
-    // The short catalogue deliberately retains its established app-only list.
-    if mode == CliHelpMode::Command && target.is_empty() {
-        if let Some(shape_config) = shape_config.filter(|config| config.is_command_enabled())
-            && args.find_subcommand("shape").is_none()
-        {
-            let sub = builtin_shape_subcommand(shape_config.default_depth);
-            commands.push(catalogue_row(
-                &HelpCatalogueNode {
-                    args: sub.args(),
-                    ancestors: vec![args],
-                    path: vec!["shape".into()],
-                    effective: vec!["shape".into()],
-                    selected: Some(&sub),
-                    include_args: false,
-                },
-                schema,
-                config,
-            ));
-        }
-        if schema.special().version.is_some()
-            && args.find_subcommand("version").is_none()
-            && !args
-                .args()
-                .iter()
-                .any(|(_, arg)| arg.kind().is_positional())
-        {
-            commands.push(crate::CliHelpCommand {
-                path: vec!["version".into()],
-                aliases: Vec::new(),
-                invokable: true,
-                summary: Some("Show version information and exit.".into()),
-                details: None,
-                arguments: Vec::new(),
-                implementation_source: None,
-                implementation_url: None,
-            });
-        }
-    }
-
-    let config_roots = schema
-        .configs()
-        .iter()
-        .filter_map(|root| {
-            let flag = format!("--{}", root.field_name()?.to_kebab_case());
-            Some(CliHelpConfigRoot {
-                flag: flag.clone(),
-                summary: root.docs().summary().map(str::to_owned),
-                file_extensions: config_file_extensions
-                    .iter()
-                    .map(|ext| (*ext).to_owned())
-                    .collect(),
-                overrides: config_override_help_items(&flag, root)
-                    .into_iter()
-                    .map(|item| {
-                        let enum_values = match item.value.inner_if_option() {
-                            ConfigValueSchema::Enum(schema) => {
-                                schema.variants().keys().cloned().collect()
-                            }
-                            _ => Vec::new(),
-                        };
-                        crate::CliHelpArgument {
-                            spellings: vec![item.flag],
-                            value_type: item.value.type_identifier().into(),
-                            value_label: Some(
-                                item.value
-                                    .inner_if_option()
-                                    .type_identifier()
-                                    .to_uppercase(),
-                            ),
-                            optional_value: false,
-                            positional: false,
-                            required: false,
-                            multiple: false,
-                            default_value: None,
-                            enum_values,
-                            summary: item.help.map(str::to_owned),
-                            details: None,
-                        }
-                    })
-                    .collect(),
-            })
-        })
-        .collect();
-
-    // --shape is opt-in and not a normal ArgSchema. Include it once where it
-    // is actually supported and not shadowed by a host option.
-    let mut global_args = global
-        .iter()
-        .map(|flag| describe_help_arg(flag.arg, Some(flag)))
-        .collect::<Vec<_>>();
-    if mode != CliHelpMode::Short
-        && let Some(shape) = shape_config.filter(|config| config.is_flag_enabled())
-        && nodes
-            .iter()
-            .zip(&effective_flags)
-            .filter(|(node, _)| node.include_args)
-            .all(|(_, flags)| {
-                flags
-                    .iter()
-                    .all(|flag| flag.longs.iter().all(|name| name.name != "shape"))
-            })
-    {
-        global_args.push(crate::CliHelpArgument {
-            spellings: vec!["--shape".into()],
-            value_type: "usize".into(),
-            value_label: Some("DEPTH".into()),
-            optional_value: true,
-            positional: false,
-            required: false,
-            multiple: false,
-            default_value: Some(shape.default_depth.to_string()),
-            enum_values: Vec::new(),
-            summary: Some("Inspect the command output shape.".into()),
-            details: None,
-        });
-    }
-    crate::CliHelpOutput {
-        program_name,
-        version: config.version.clone(),
-        target,
-        mode,
-        description: docs
-            .summary()
-            .map(str::to_owned)
-            .or_else(|| config.description.clone()),
-        global_args,
-        commands,
-        config_roots,
-        width: config.width,
-    }
-}
-
-struct HelpCatalogueNode<'a> {
-    args: &'a ArgLevelSchema,
-    ancestors: Vec<&'a ArgLevelSchema>,
-    path: Vec<String>,
-    effective: Vec<String>,
-    selected: Option<&'a Subcommand>,
-    include_args: bool,
-}
-
-fn collect_catalogue_nodes<'a>(
-    nodes: &mut Vec<HelpCatalogueNode<'a>>,
-    args: &'a ArgLevelSchema,
-    ancestors: &[&'a ArgLevelSchema],
-    path: &[String],
-    effective: &[String],
-    selected: Option<&'a Subcommand>,
-) {
-    if !args.has_subcommands() || args.subcommand_optional() {
-        nodes.push(HelpCatalogueNode {
-            args,
-            ancestors: ancestors.to_vec(),
-            path: path.to_vec(),
-            effective: effective.to_vec(),
-            selected,
-            include_args: true,
-        });
-    }
-    for sub in args.subcommands().values() {
-        let mut parents = ancestors.to_vec();
-        parents.push(args);
-        let mut path = path.to_vec();
-        path.push(sub.cli_name().to_owned());
-        let mut effective = effective.to_vec();
-        effective.push(sub.effective_name().to_owned());
-        collect_catalogue_nodes(nodes, sub.args(), &parents, &path, &effective, Some(sub));
-    }
-}
-
-fn catalogue_row(
-    node: &HelpCatalogueNode<'_>,
-    schema: &Schema,
-    config: &HelpConfig,
-) -> crate::CliHelpCommand {
-    let docs = node
-        .selected
-        .map(|sub| Cow::Borrowed(sub.docs()))
-        .unwrap_or_else(|| root_docs(schema, config));
-    let source = if config.include_implementation_source_file {
-        node.selected
-            .and_then(|sub| sub.mounted_shape())
-            .and_then(|shape| shape.source_file)
-            .or_else(|| {
-                config.root_shape.and_then(|shape| {
-                    implementation_source_for_subcommand_path(shape, &node.effective)
-                })
-            })
-            .or_else(|| {
-                node.selected
-                    .and_then(|sub| sub.payload_shape().source_file)
-            })
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    let implementation_url = source
-        .as_deref()
-        .and_then(|source| config.implementation_url.as_ref().map(|url| url(source)));
-    crate::CliHelpCommand {
-        path: node.path.clone(),
-        aliases: node
-            .selected
-            .map(|sub| sub.aliases().to_vec())
-            .unwrap_or_default(),
-        invokable: !node.args.has_subcommands() || node.args.subcommand_optional(),
-        summary: docs.summary().map(str::to_owned),
-        details: docs.details().map(str::to_owned),
-        arguments: Vec::new(),
-        implementation_source: source,
-        implementation_url,
-    }
-}
-
-fn same_help_arg(a: &HelpArg<'_>, b: &HelpArg<'_>) -> bool {
-    core::ptr::eq(a.arg, b.arg) && a.short == b.short && a.longs == b.longs
-}
-
-fn describe_help_arg(arg: &ArgSchema, names: Option<&HelpArg<'_>>) -> crate::CliHelpArgument {
-    let positional = arg.kind().is_positional();
-    let schema = arg.cli_value_schema();
-    let enum_values = schema
-        .enum_variants()
-        .map(<[String]>::to_vec)
-        .unwrap_or_default();
-    let value_label = if matches!(
-        arg.named_value_mode(),
-        Some(NamedValueMode::RequiredValue | NamedValueMode::OptionalValue)
-    ) {
-        Some(arg.label().map(str::to_uppercase).unwrap_or_else(|| {
-            if enum_values.is_empty() {
-                schema.type_identifier().to_uppercase()
-            } else {
-                enum_values.join(",")
-            }
-        }))
-    } else {
-        None
-    };
-    let mut spellings = Vec::new();
-    if positional {
-        spellings.push(format!("<{}>", arg.name().to_uppercase()));
-    } else if let Some(names) = names {
-        if let Some(short) = names.short {
-            spellings.push(format!("-{short}"));
-        }
-        spellings.extend(
-            names
-                .longs
-                .iter()
-                .map(|long| format!("--{}", long.display(true))),
-        );
-    }
-    crate::CliHelpArgument {
-        spellings,
-        value_type: schema.type_identifier().to_owned(),
-        value_label,
-        optional_value: arg.named_value_mode() == Some(NamedValueMode::OptionalValue),
-        positional,
-        required: arg.required(),
-        multiple: arg.multiple() || arg.kind().is_counted(),
-        default_value: arg.default().map(config_value_summary),
-        enum_values,
-        summary: arg.docs().summary().map(str::to_owned),
-        details: arg.docs().details().map(str::to_owned),
-    }
-}
-
-/// Semantic help for the synthetic shape command, using its actual argument schema.
-pub(crate) fn describe_builtin_shape_help(
-    schema: &Schema,
-    config: &HelpConfig,
-    shape_config: &ShapeConfig,
-    subcommand: Option<&str>,
-) -> crate::CliHelpOutput {
-    let sub = builtin_shape_subcommand(shape_config.default_depth);
-    let _ = schema;
-    // Stand-alone view uses the same synthetic schema, including depth default.
-    let standalone = Schema::from_builtin_subcommand(&sub);
-    let path = subcommand
-        .and_then(|name| standalone.args().find_subcommand(name))
-        .map(|child| vec![child.effective_name().to_owned()])
-        .unwrap_or_default();
-    let mut result = describe_cli_help(
-        &standalone,
-        &path,
-        config,
-        crate::CliHelpMode::Command,
-        &[],
-        None,
-    );
-    result.target.insert(0, "shape".into());
-    for command in &mut result.commands {
-        command.path.insert(0, "shape".into());
-    }
-    result
 }

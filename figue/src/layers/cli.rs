@@ -1281,6 +1281,14 @@ impl<'a> ParseContext<'a> {
                 self.parse_long_flag(arg, root);
                 return true;
             }
+        } else if let Some(short) = arg.strip_prefix('-').and_then(|name| name.chars().next())
+            && root
+                .args()
+                .iter()
+                .any(|(_, arg)| arg.kind().short() == Some(short))
+        {
+            self.parse_short_flag(arg, root);
+            return true;
         }
         false
     }
