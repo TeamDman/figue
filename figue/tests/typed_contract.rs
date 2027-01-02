@@ -956,3 +956,155 @@ fn registry_validates_resolved_config_env_and_defaults() {
         }
     }
 }
+
+#[test]
+fn native_spans_preserve_path_terminators_and_literal_layout() {
+    #[derive(Facet)]
+    struct PathReceipt {
+        root: String,
+        label: String,
+        next: String,
+        count: i32,
+        #[facet(sensitive)]
+        secret: String,
+    }
+    let value = PathReceipt {
+        root: r"C:\".into(),
+        label: "literal  spaces\n  untouched \"quotes\"#".into(),
+        next: r"D:\another\".into(),
+        count: 7,
+        secret: "hidden-secret".into(),
+    };
+    let registry = formats();
+    let render = |id| {
+        registry
+            .render(id, &value, OutputContext::default(), None)
+            .unwrap()
+    };
+    let plain = render("facet");
+    let short = render("facet-short");
+    assert!(short.contains(&value.label), "{short:?}");
+    assert_eq!(short.matches('\n').count(), 1, "{short:?}");
+    assert!(short.contains(r#"root: "C:\", label: "#), "{short:?}");
+    assert!(
+        short.contains(r#"next: "D:\another\", count: 7"#),
+        "{short:?}"
+    );
+    let boxed = render("facet-boxed");
+    assert!(boxed.contains("\n    root: "), "{boxed:?}");
+    assert!(boxed.contains("\n    count: 7"), "{boxed:?}");
+    assert!(boxed.contains(&value.label), "{boxed:?}");
+    let boxed_short = render("facet-boxed-short");
+    assert_eq!(boxed_short.matches('\n').count(), 1, "{boxed_short:?}");
+    assert!(boxed_short.contains(&short), "{boxed_short:?}");
+    let ansi = render("ansi");
+    assert_eq!(strip_ansi_escapes::strip(&ansi), plain.as_bytes());
+    assert!(ansi.contains('\u{1b}'));
+    for output in [plain, short, boxed, boxed_short, ansi] {
+        assert!(!output.contains(&value.secret));
+    }
+}
+
+#[test]
+fn ansi_after_drive_root_escapes_unsafe_data_without_losing_style() {
+    #[derive(Facet)]
+    struct PathReceipt {
+        root: String,
+        control: String,
+        after: String,
+        number: u8,
+    }
+    let value = PathReceipt {
+        root: r"C:\".into(),
+        control: "\u{1b}]52;c;literal\u{7}\u{1b}[39m\u{1b}[1m\u{1b}[38;2;1;0;3m".into(),
+        after: "visible  spaces".into(),
+        number: 42,
+    };
+    let registry = formats();
+    let render = |id| {
+        registry
+            .render(id, &value, OutputContext::default(), None)
+            .unwrap()
+    };
+    let text = render("text");
+    let ansi = render("ansi");
+    assert_eq!(strip_ansi_escapes::strip(&ansi), text.as_bytes());
+    assert!(!ansi.contains("\u{1b}]52"), "{ansi:?}");
+    assert!(!ansi.contains('\u{7}'), "{ansi:?}");
+    assert!(text.contains("\\u{1b}"), "{text:?}");
+    assert!(text.contains("visible  spaces"), "{text:?}");
+    let after = ansi.find("visible  spaces").unwrap();
+    assert!(
+        ansi[after..].contains("\u{1b}["),
+        "later spans unstyled: {ansi:?}"
+    );
+    assert!(ansi[after..].contains("42"), "{ansi:?}");
+    assert!(!ansi.contains("\u{1b}[38;2;1;0;3m"), "{ansi:?}");
+}
+
+#[test]
+fn native_spans_preserve_opaque_debug_literals() {
+    #[derive(Facet)]
+    #[facet(opaque)]
+    struct Opaque(String);
+    impl std::fmt::Debug for Opaque {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Opaque({:?})", self.0)
+        }
+    }
+    #[derive(Facet)]
+    struct Receipt {
+        root: String,
+        opaque: Opaque,
+        next: String,
+    }
+    let value = Receipt {
+        root: r"C:\".into(),
+        opaque: Opaque("escaped \"quotes\"  with spaces and \\ endings".into()),
+        next: "later".into(),
+    };
+    let registry = formats();
+    let render = |id| {
+        registry
+            .render(id, &value, OutputContext::default(), None)
+            .unwrap()
+    };
+    let opaque = format!("{:?}", value.opaque);
+    let plain = render("facet");
+    assert!(plain.contains(&opaque), "{plain:?}");
+    let short = render("facet-short");
+    assert!(!short.contains('\n'), "{short:?}");
+    assert!(short.contains(&opaque), "{short:?}");
+    let ansi = render("ansi");
+    assert_eq!(strip_ansi_escapes::strip(&ansi), plain.as_bytes());
+}
+
+#[test]
+fn exhausted_marker_palette_preserves_exact_plain_fallback() {
+    #[derive(Facet)]
+    struct Receipt {
+        root: String,
+        adversarial: String,
+        next: String,
+    }
+    let value = Receipt {
+        root: r"C:\".into(),
+        adversarial: (0..=u8::MAX)
+            .map(|seed| format!("\x1b[38;2;1;{seed};3m  "))
+            .collect(),
+        next: "later  spaces".into(),
+    };
+    let registry = formats();
+    let render = |id| {
+        registry
+            .render(id, &value, OutputContext::default(), None)
+            .unwrap()
+    };
+    // No private marker can be guaranteed absent. The complete plain value
+    // is authoritative; the fallback neither guesses boundaries nor eats SGR data.
+    assert_eq!(render("facet-short"), render("facet"));
+    let text = render("text");
+    assert_eq!(render("ansi"), text);
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.contains(r"\u{1b}[38;2;1;255;3m  "));
+}

@@ -2,7 +2,7 @@
 //! terminal and stderr progress; rendering never prints or exits.
 mod format_text;
 mod indent_writer;
-mod literal_ranges;
+mod native_spans;
 mod output_context;
 mod output_format_error;
 mod output_format_info;

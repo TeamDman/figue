@@ -300,7 +300,7 @@ impl OutputFormatRegistry {
                 }
             }
             "facet" => writer.write_all(pretty_peek(value).as_bytes())?,
-            "facet-short" => writer.write_all(compact_facet(&pretty_peek(value)).as_bytes())?,
+            "facet-short" => writer.write_all(compact_facet(value).as_bytes())?,
             "json-boxed" | "json-boxed-short" | "facet-boxed" | "facet-boxed-short" => {
                 let mut shape = OutputShape::from_shape(value.shape());
                 if let Some(name) = canonical_name {
@@ -322,21 +322,19 @@ impl OutputFormatRegistry {
                         writer.write_all(b"}")?;
                     }
                     "facet-boxed" | "facet-boxed-short" => {
-                        let shape = pretty_peek(Peek::new(&shape));
-                        let value = pretty_peek(value);
                         if format == "facet-boxed-short" {
                             write!(
                                 writer,
                                 "OutputReceipt {{ shape: {}, value: {} }}",
-                                compact_facet(&shape),
-                                compact_facet(&value)
+                                compact_facet(Peek::new(&shape)),
+                                compact_facet(value)
                             )?;
                         } else {
                             write!(
                                 writer,
                                 "OutputReceipt {{\n  shape: {},\n  value: {},\n}}",
-                                indent_facet(&shape),
-                                indent_facet(&value)
+                                indent_facet(Peek::new(&shape)),
+                                indent_facet(value)
                             )?;
                         }
                     }
